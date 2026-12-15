@@ -39,13 +39,13 @@ jobs:
       # when b is falsy. A PR needs its commits and refs; the sweep reads every blob in history.
       - name: Checkout (PR — commits and refs, blobs on demand)
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
       - name: Checkout (sweep — full history)
         if: github.event_name != 'pull_request'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
