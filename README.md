@@ -29,7 +29,7 @@ Sentry.init({
 });
 ```
 
-That's the whole integration. It redacts emails, JWTs, bearer tokens, provider API keys and webhook signing secrets out of messages, stack frames, URLs, breadcrumbs, headers and contexts; drops cookies and request bodies; and narrows `user` down to the id you set on purpose.
+That's the whole integration. It redacts emails, JWTs, bearer tokens, provider API keys, webhook signing secrets and `key=value` secrets (JSON and `util.inspect` forms included) out of the message and `logentry`, exception values and their stack frames' local variables, the transaction name, tags, URLs and query strings, headers (client-IP headers included), breadcrumbs, `extra` and contexts; replaces binary data with its length; drops cookies and request bodies; and narrows `user` down to the id you set on purpose. The source lines Sentry attaches to a stack frame are not swept.
 
 ## Why not just hash the identifiers?
 
@@ -56,7 +56,9 @@ A single pass consumes each match exactly once and never rescans, so rule order 
 
 **Never throws.** A scrubber that throws inside `beforeSend` drops the event and blinds your triage — the exact failure it exists to prevent. Errors and Dates are unwrapped explicitly (their fields are non-enumerable, so the naive object walk reduces a whole `Error` to `{}`), invalid Dates are guarded, and depth is capped.
 
-**Booleans are never redacted.** `/email/i` is a substring match, so `emailVerified: true` became `'[email:redacted]'` — destroying a debugging signal while implying an address had been scrubbed. A boolean carries no PII no matter what the key is called.
+**Booleans are never redacted.** `/email/i` is a substring match, so `emailVerified: true` became `'[email:redacted]'` — destroying a debugging signal while implying an address had been scrubbed. A boolean carries no PII no matter what the key is called. For the same reason a number under an `email` key (`emailCount: 5`) is kept, and in free text an unquoted `true`, `false`, `null` or `undefined` after a secret key (`"refresh_token":null`) is left alone.
+
+**The sweep runs in linear time.** It runs over every string in an event, including ones an attacker controls (a User-Agent, a URL), before truncation. A rule that can rescan the rest of the input from every start position turns one long header into seconds of blocked event loop — 40,000 characters of `a.` took 0.8 s against the unbounded email rule in 1.0. So every rule is written to try each run of characters from one start: the email rule is bounded (64-character local part, 253-character domain), the JWT rule starts only at the beginning of a base64url run, and a secret key's prefix cannot cross a `-`. A quoted secret is redacted whole up to 512 characters; past that, its first word is. `src/__tests__/linear.test.ts` holds each rule to that on 40,000-character adversarial inputs.
 
 ## Request bodies are dropped, not scrubbed
 
@@ -95,9 +97,9 @@ scrubber.redactString('join_code=9F2K1 expired');
 // → 'join_code=[code:redacted] expired'
 ```
 
-`keyValueRule` matches key spellings loosely — `api_key`, `api-key`, `api key` and `apikey` all hit. `minValueLength` guards against shredding ordinary prose: `uid=abc` is left alone because a three-character value isn't an identifier.
+`keyValueRule` matches key spellings loosely — `api_key`, `api-key`, `api key` and `apikey` all hit — and after a `prefix_` (`old_join_code=…`). Keys and values may be quoted, as `JSON.stringify` and `util.inspect` write them; the quotes are kept, so `{"join_code":"9F2K1"}` becomes `{"join_code":"[code:redacted]"}` and stays valid JSON. `minValueLength` guards against shredding ordinary prose: `uid=abc` is left alone because a three-character value isn't an identifier.
 
-Rules are combined with **named** capture groups, so adding one can't silently shift another rule's arguments. Invalid or duplicate rule names throw at construction rather than producing a quietly broken regex.
+Rules are combined with **named** capture groups, so adding one can't silently shift another rule's arguments. Invalid or duplicate rule names throw at construction rather than producing a quietly broken regex. All rules are compiled into one regex with the `g` and `i` flags, whatever you wrote: a rule is always global and case-insensitive. A rule's `replace` that throws turns its match into `[scrub-error]`.
 
 ## What's redacted by default
 
@@ -107,11 +109,14 @@ Rules are combined with **named** capture groups, so adding one can't silently s
 | `eyJhbGci….eyJzdWIi….SflKxw…` (JWT) | `[token:redacted]` |
 | `Bearer abc123.def-456` | `Bearer [token:redacted]` |
 | `sk_live_…`, `pk_…`, `rk_…`, `whsec_…` | `[key:redacted]` |
-| `auth_token=abc123xyz` | `auth_token=[redacted]` |
-| `uid=FIREBASEUID12345` | `uid=[user:redacted]` |
+| `someone%40example.com` | `[email:redacted]` |
+| `auth_token=abc123xyz`, `client_secret=…`, `refreshToken: …` | `auth_token=[redacted]` |
+| `{"password":"hunter 2"}`, `{ password: 'hunter2' }` | `{"password":"[redacted]"}`, `{ password: '[redacted]' }` |
+| `uid=FIREBASEUID12345`, `firebase_uid=…` | `uid=[user:redacted]` |
 | `invite_code=AB12CD` | `invite_code=[code:redacted]` |
+| a Buffer, TypedArray or ArrayBuffer | `[binary:<n> bytes]` |
 
-Structured keys matching `token`, `secret`, `password`, `authorization`, `api_key`, `signature` or `cookie` are redacted by key. Identifier keys (`uid`, `user_id`, `account_id`, `customer_id`, `member_id`) become `[user:redacted]`; `email` keys become `[email:redacted]`.
+Structured keys matching `token`, `secret`, `password` (not `passwordPolicy`), `authorization`, `api_key`, `signature`, `cookie` (not `cookieConsent`) or a client-IP header (`x-forwarded-for`, `x-real-ip`, `cf-connecting-ip`, `true-client-ip`, `forwarded`) are redacted by key. Identifier keys (`uid`, `user_id`, `account_id`, `customer_id`, `member_id`) become `[user:redacted]`; `invite` (not `inviterName`), `access_code` and `referral_code` keys become `[code:redacted]`; `email` keys become `[email:redacted]`. Object keys are swept like any other string, so a map keyed by email address ships `[email:redacted]`, `[email:redacted]#2`, ….
 
 ## API
 
@@ -121,9 +126,20 @@ Structured keys matching `token`, `secret`, `password`, `authorization`, `api_ke
 | `redactString(text)` | Sweep a single string. |
 | `createScrubber(options)` | Build a configured scrubber — `{ redactString, scrubSentryEvent, scrubValue }`. |
 | `keyValueRule(config)` | Build a `key=value` sweep rule. |
+| `buildSweepRegex(rules)` | Compile rules into the one regex `redactString` uses. Forces the `gi` flags; throws on an invalid or duplicate rule name. |
 | `defaultRules`, `defaultKeys` | The built-in rule set and key patterns, for composing. |
 
+| Type | Purpose |
+| --- | --- |
+| `ScrubOptions` | The options `createScrubber` takes. |
+| `Scrubber` | What `createScrubber` returns. |
+| `KeyPatterns` | The four key classes: `secret`, `identifier`, `code`, `email`. |
+| `SweepRule` | A value-sweep rule: `name`, `pattern`, `replace`. |
+| `ScrubbableEvent` | The parts of a Sentry event the scrubber reads, typed without an SDK dependency. |
+
 Options: `keys`, `rules`, `maxDepth` (default 8), `maxStringLength` (default 2000), `dropRequestBody` (default true).
+
+Anything the scrubber cannot walk — a getter that throws, a shape no SDK sends — becomes `[scrub-error]`, never the raw value.
 
 ## Caveats
 

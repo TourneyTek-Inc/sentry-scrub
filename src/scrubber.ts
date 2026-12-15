@@ -1,21 +1,8 @@
 /**
  * PII/secret scrubbing for Sentry events.
  *
- * Redacts rather than hashes. A truncated hash of an email is
- * brute-forceable against a candidate list, and your error tracker is a
- * third party — so nothing reversible goes over the wire. Correlate users
- * via Sentry's own `setUser({ id })`, which is an explicit, auditable
- * choice, rather than as a side effect of whatever happened to land in a
- * string.
- *
- * Contract:
- *   - **Never throws.** A scrubber that throws inside `beforeSend` drops
- *     the event and blinds your triage — the exact failure it exists to
- *     prevent.
- *   - Redact on the KEY when the key names a secret, before ever looking
- *     at the value (an auth header's value is opaque bytes).
- *   - Then sweep the VALUE for anything that leaked in from a message or
- *     a stack string.
+ * Why it redacts rather than hashes, why it never throws, and the order
+ * of key and value checks: README.md, "The design decisions that matter".
  */
 
 import { buildSweepRegex, defaultRules, type SweepRule } from './rules.js';
@@ -33,9 +20,13 @@ export interface KeyPatterns {
 }
 
 export const defaultKeys: KeyPatterns = {
-  secret: /(?:token|secret|password|authorization|api[_-]?key|auth[_-]?token|signature|cookie)/i,
+  // The client-IP headers a proxy adds (`x-forwarded-for`, `x-real-ip`,
+  // `cf-connecting-ip`, `true-client-ip`, `x-vercel-proxied-for`,
+  // `forwarded`) carry the user's address.
+  secret:
+    /(?:token|secret|password(?![_-]?policy)|authorization|api[_-]?key|signature|cookie(?![_-]?consent)|forwarded[_-]?for|real[_-]?ip|client[_-]?ip|connecting[_-]?ip|proxied[_-]?for|^forwarded$)/i,
   identifier: /(?:\buid\b|user[_-]?id|account[_-]?id|customer[_-]?id|member[_-]?id)/i,
-  code: /(?:invite|invite[_-]?code|access[_-]?code|referral[_-]?code)/i,
+  code: /(?:invite(?!r[_-]?name)|access[_-]?code|referral[_-]?code)/i,
   email: /email/i,
 };
 
@@ -79,6 +70,11 @@ export interface ScrubOptions {
  */
 export interface ScrubbableEvent {
   message?: unknown;
+  /** The route or operation name; a raw path can carry an email. */
+  transaction?: unknown;
+  tags?: unknown;
+  /** Where `captureMessage` with parameters puts its template and values. */
+  logentry?: { message?: unknown; params?: unknown };
   request?: {
     url?: unknown;
     headers?: unknown;
@@ -86,7 +82,13 @@ export interface ScrubbableEvent {
     query_string?: unknown;
     data?: unknown;
   };
-  exception?: { values?: Array<{ value?: unknown }> };
+  exception?: {
+    values?: Array<{
+      value?: unknown;
+      /** `vars` holds a frame's local variables (`includeLocalVariables`). */
+      stacktrace?: { frames?: Array<{ vars?: unknown }> };
+    }>;
+  };
   breadcrumbs?: Array<{ message?: unknown; data?: unknown }>;
   extra?: unknown;
   contexts?: unknown;
@@ -102,6 +104,31 @@ export interface Scrubber {
   scrubValue: (value: unknown, key?: string) => unknown;
 }
 
+/** What a value that could not be scrubbed becomes — never the raw value. */
+const SCRUB_ERROR = '[scrub-error]';
+
+const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
+
+/**
+ * The byte length of a binary value — a Buffer, TypedArray, DataView or
+ * ArrayBuffer, or the `{ type: 'Buffer', data: [...] }` shape a Buffer
+ * takes once serialised — or `undefined` for anything else.
+ */
+function binaryLength(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') {
+    return (value as ArrayBuffer).byteLength;
+  }
+  const shaped = value as { type?: unknown; data?: unknown };
+  if (shaped.type === 'Buffer' && Array.isArray(shaped.data)) return shaped.data.length;
+  return undefined;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 export function createScrubber(options: ScrubOptions = {}): Scrubber {
   const keys: KeyPatterns = { ...defaultKeys, ...options.keys };
   const rules = options.rules ?? defaultRules;
@@ -112,35 +139,48 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
   const sweepRe = buildSweepRegex(rules);
   const byName = new Map(rules.map((r) => [r.name, r]));
 
-  /**
-   * Redact FIRST, truncate second. The reverse order leaks: a secret
-   * straddling the truncation boundary gets sliced into a fragment that
-   * no longer matches its pattern and sails through. Truncating a
-   * 1960-char string + a JWT left a real header and claims in the clear.
-   */
+  /** Redact FIRST, truncate second (README, "Redact first, truncate second"). */
   function redactString(value: string): string {
-    // The regex is stateful (`g`); reset so a previous call can't cause
-    // this one to start mid-string.
-    sweepRe.lastIndex = 0;
+    try {
+      // The regex is stateful (`g`); reset so a previous call can't cause
+      // this one to start mid-string.
+      sweepRe.lastIndex = 0;
 
-    const swept = value.replace(sweepRe, (...args: unknown[]) => {
-      const match = args[0] as string;
-      const groups = args[args.length - 1] as Record<string, string | undefined> | undefined;
-      if (!groups) return match;
+      const swept = String(value).replace(sweepRe, (...args: unknown[]) => {
+        const match = args[0] as string;
+        const groups = args[args.length - 1] as Record<string, string | undefined> | undefined;
+        if (!groups) return match;
 
-      for (const [name, text] of Object.entries(groups)) {
-        if (text === undefined) continue;
-        const rule = byName.get(name);
-        if (!rule) continue; // a `{name}Key` sub-group, not a rule itself
-        return rule.replace(text, groups[`${name}Key`]);
-      }
-      return match;
-    });
+        for (const [name, text] of Object.entries(groups)) {
+          if (text === undefined) continue;
+          const rule = byName.get(name);
+          if (!rule) continue; // a `{name}Key` sub-group, not a rule itself
+          // A consumer's rule that throws loses its match, not the event.
+          try {
+            return String(rule.replace(text, groups[`${name}Key`]));
+          } catch {
+            return SCRUB_ERROR;
+          }
+        }
+        return match;
+      });
 
-    return swept.length > maxString ? `${swept.slice(0, maxString)}…[truncated]` : swept;
+      return swept.length > maxString ? `${swept.slice(0, maxString)}…[truncated]` : swept;
+    } catch {
+      return SCRUB_ERROR;
+    }
   }
 
+  /** Scrub one value; anything that throws becomes `[scrub-error]`, never the raw value. */
   function scrubValue(value: unknown, key = '', depth = 0): unknown {
+    try {
+      return scrubAny(value, key, depth);
+    } catch {
+      return SCRUB_ERROR;
+    }
+  }
+
+  function scrubAny(value: unknown, key: string, depth: number): unknown {
     if (value === null || value === undefined) return value;
     if (depth > maxDepth) return '[depth-limit]';
 
@@ -152,10 +192,17 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     if (keys.secret.test(key)) return '[redacted]';
     if (keys.identifier.test(key)) return '[user:redacted]';
     if (keys.code.test(key)) return '[code:redacted]';
-    if (keys.email.test(key)) return '[email:redacted]';
+    // A number under an email key is a count (`emailCount: 5`), never an
+    // address. Codes stay redacted: an invite code can be all digits.
+    if (keys.email.test(key)) return typeof value === 'number' ? value : '[email:redacted]';
 
     if (typeof value === 'string') return redactString(value);
     if (typeof value === 'number') return value;
+
+    // Bytes are not text to sweep: a Buffer walked as an object becomes
+    // `{"0":97,"1":64,…}`, which decodes straight back to the payload.
+    const bytes = binaryLength(value);
+    if (bytes !== undefined) return `[binary:${bytes} bytes]`;
 
     // `instanceof` alone is unreliable across realms (RN bridges,
     // Electron contexts, vm), so check the internal tag too — a missed
@@ -188,8 +235,24 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
 
     if (typeof value === 'object') {
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = scrubValue(v, k, depth + 1);
+      // Keys are swept too — a map keyed by email ships its keys. Two keys
+      // that redact alike get `#2`, `#3`… rather than overwrite each other.
+      const nextSuffix = new Map<string, number>();
+      for (const k of Object.keys(value)) {
+        let v: unknown;
+        try {
+          v = (value as Record<string, unknown>)[k]; // a getter may throw
+        } catch {
+          v = SCRUB_ERROR;
+        }
+        let outKey = redactString(k);
+        if (hasOwn(out, outKey)) {
+          let n = nextSuffix.get(outKey) ?? 2;
+          while (hasOwn(out, `${outKey}#${n}`)) n++;
+          nextSuffix.set(outKey, n + 1);
+          outKey = `${outKey}#${n}`;
+        }
+        out[outKey] = scrubValue(v, k, depth + 1);
       }
       return out;
     }
@@ -198,50 +261,127 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     return undefined;
   }
 
+  /**
+   * The `[[key, value]]` form of `query_string`: each value is judged by
+   * its own key, as it would be in an object.
+   */
+  function scrubQueryPairs(pairs: unknown[]): unknown[] {
+    return pairs.map((pair) =>
+      Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string'
+        ? [redactString(pair[0]), scrubValue(pair[1], pair[0], 1)]
+        : scrubValue(pair, 'query_string', 1),
+    );
+  }
+
+  /** A free-text field: swept if it is a string, scrubbed as a value if it is anything else. */
+  const scrubText = (value: unknown, key: string) =>
+    typeof value === 'string' ? redactString(value) : scrubValue(value, key);
+
+  function scrubRequest(req: unknown): unknown {
+    if (!isRecord(req)) return scrubValue(req, 'request');
+    if (req.url !== undefined) req.url = scrubText(req.url, 'url');
+    if (typeof req.query_string === 'string') req.query_string = redactString(req.query_string);
+    else if (Array.isArray(req.query_string)) req.query_string = scrubQueryPairs(req.query_string);
+    else if (req.query_string) req.query_string = scrubValue(req.query_string, 'query_string');
+    if (req.headers) req.headers = scrubValue(req.headers, 'headers');
+    if (req.cookies) req.cookies = '[redacted]';
+    if ('data' in req && req.data !== undefined) {
+      req.data = dropRequestBody ? '[body-dropped]' : scrubValue(req.data, 'data');
+    }
+    return req;
+  }
+
+  function scrubException(exception: unknown): unknown {
+    if (!isRecord(exception)) return scrubValue(exception, 'exception');
+    const values = exception.values;
+    if (values === undefined) return exception;
+    if (!Array.isArray(values)) {
+      exception.values = scrubValue(values, 'values');
+      return exception;
+    }
+    for (let i = 0; i < values.length; i++) {
+      const ex: unknown = values[i];
+      if (!isRecord(ex)) {
+        values[i] = scrubValue(ex, 'exception');
+        continue;
+      }
+      if (ex.value !== undefined) ex.value = scrubText(ex.value, 'value');
+      const frames = isRecord(ex.stacktrace) ? ex.stacktrace.frames : undefined;
+      if (!Array.isArray(frames)) continue;
+      for (const frame of frames) {
+        if (isRecord(frame) && frame.vars !== undefined) frame.vars = scrubValue(frame.vars, 'vars');
+      }
+    }
+    return exception;
+  }
+
+  function scrubBreadcrumbs(crumbs: unknown): unknown {
+    if (!Array.isArray(crumbs)) return scrubValue(crumbs, 'breadcrumbs');
+    for (let i = 0; i < crumbs.length; i++) {
+      const crumb: unknown = crumbs[i];
+      if (!isRecord(crumb)) {
+        crumbs[i] = scrubValue(crumb, 'breadcrumb');
+        continue;
+      }
+      if (crumb.message !== undefined) crumb.message = scrubText(crumb.message, 'message');
+      if (crumb.data) crumb.data = scrubValue(crumb.data, 'data');
+    }
+    return crumbs;
+  }
+
+  function scrubLogentry(log: unknown): unknown {
+    if (!isRecord(log)) return scrubValue(log, 'logentry');
+    if (log.message !== undefined) log.message = scrubText(log.message, 'message');
+    if (log.params !== undefined) log.params = scrubValue(log.params, 'params');
+    return log;
+  }
+
+  /**
+   * Each part of the event is walked on its own. A part that throws —
+   * a getter, a frozen object, a shape no SDK sends — is replaced with
+   * `[scrub-error]` rather than shipped raw, and the rest still runs.
+   */
   function scrubSentryEvent<T extends ScrubbableEvent>(event: T): T {
-    if (typeof event.message === 'string') {
-      event.message = redactString(event.message);
-    }
+    if (!isRecord(event)) return event;
+    const fields = event as Record<string, unknown>;
 
-    if (event.request) {
-      const req = event.request;
-      if (typeof req.url === 'string') req.url = redactString(req.url);
-      if (typeof req.query_string === 'string') req.query_string = redactString(req.query_string);
-      else if (req.query_string) req.query_string = scrubValue(req.query_string, 'query_string');
-      if (req.headers) req.headers = scrubValue(req.headers, 'headers');
-      if (req.cookies) req.cookies = '[redacted]';
-      if ('data' in req && req.data !== undefined) {
-        req.data = dropRequestBody ? '[body-dropped]' : scrubValue(req.data, 'data');
+    const parts: Array<[field: string, scrub: (value: unknown) => unknown]> = [
+      ['message', (v) => scrubText(v, 'message')],
+      ['transaction', (v) => scrubText(v, 'transaction')],
+      ['logentry', scrubLogentry],
+      ['tags', (v) => scrubValue(v, 'tags')],
+      ['request', scrubRequest],
+      ['exception', scrubException],
+      ['breadcrumbs', scrubBreadcrumbs],
+      ['extra', (v) => scrubValue(v, 'extra')],
+      // Anything attached via Sentry.setContext(). The SDK's own auto
+      // contexts (os/runtime/trace) pass through untouched — no key
+      // matches and hex ids don't trip the sweep.
+      ['contexts', (v) => scrubValue(v, 'contexts')],
+      // `user` is kept, but narrowed to the pseudonymous id you set on
+      // purpose. Sentry auto-attaches ip_address/email when
+      // sendDefaultPii is on; this is the backstop if that ever flips.
+      [
+        'user',
+        (user) => {
+          const id = isRecord(user) ? user.id : undefined;
+          return typeof id === 'string' || typeof id === 'number' ? { id } : {};
+        },
+      ],
+    ];
+
+    for (const [field, scrub] of parts) {
+      try {
+        const value = fields[field];
+        if (value === undefined || value === null || value === '') continue;
+        fields[field] = scrub(value);
+      } catch {
+        try {
+          fields[field] = SCRUB_ERROR;
+        } catch {
+          // A frozen event: nothing more can be done from here.
+        }
       }
-    }
-
-    if (event.exception?.values) {
-      for (const ex of event.exception.values) {
-        if (typeof ex.value === 'string') ex.value = redactString(ex.value);
-      }
-    }
-
-    if (event.breadcrumbs) {
-      for (const crumb of event.breadcrumbs) {
-        if (typeof crumb.message === 'string') crumb.message = redactString(crumb.message);
-        if (crumb.data) crumb.data = scrubValue(crumb.data, 'data');
-      }
-    }
-
-    if (event.extra) event.extra = scrubValue(event.extra, 'extra');
-
-    // Anything attached via Sentry.setContext(). The SDK's own auto
-    // contexts (os/runtime/trace) pass through untouched — no key matches
-    // and hex ids don't trip the sweep — but a hand-set context is
-    // arbitrary app data and gets the same treatment as `extra`.
-    if (event.contexts) event.contexts = scrubValue(event.contexts, 'contexts');
-
-    // `user` is kept, but narrowed to the pseudonymous id you set on
-    // purpose. Sentry auto-attaches ip_address/email when sendDefaultPii
-    // is on; this is the backstop if that ever flips.
-    if (event.user) {
-      const id = event.user.id;
-      event.user = typeof id === 'string' || typeof id === 'number' ? { id } : {};
     }
 
     return event;
