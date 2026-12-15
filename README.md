@@ -29,7 +29,7 @@ Sentry.init({
 });
 ```
 
-That's the whole integration. It redacts emails, JWTs, bearer tokens, provider API keys and webhook signing secrets out of messages, stack frames, URLs, breadcrumbs, headers and contexts; drops cookies and request bodies; and narrows `user` down to the id you set on purpose.
+That's the whole integration. It redacts emails, JWTs, bearer tokens, provider API keys, webhook signing secrets and `key=value` secrets (JSON and `util.inspect` forms included) out of the message and `logentry`, exception values and their stack frames' local variables, the transaction name, tags, URLs and query strings, headers (client-IP headers included), breadcrumbs, `extra` and contexts; replaces binary data with its length; drops cookies and request bodies; and narrows `user` down to the id you set on purpose. The source lines Sentry attaches to a stack frame are not swept.
 
 ## Why not just hash the identifiers?
 

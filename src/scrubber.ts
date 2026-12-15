@@ -33,7 +33,11 @@ export interface KeyPatterns {
 }
 
 export const defaultKeys: KeyPatterns = {
-  secret: /(?:token|secret|password|authorization|api[_-]?key|auth[_-]?token|signature|cookie)/i,
+  // The client-IP headers a proxy adds (`x-forwarded-for`, `x-real-ip`,
+  // `cf-connecting-ip`, `true-client-ip`, `x-vercel-proxied-for`,
+  // `forwarded`) carry the user's address.
+  secret:
+    /(?:token|secret|password|authorization|api[_-]?key|auth[_-]?token|signature|cookie|forwarded[_-]?for|real[_-]?ip|client[_-]?ip|connecting[_-]?ip|proxied[_-]?for|^forwarded$)/i,
   identifier: /(?:\buid\b|user[_-]?id|account[_-]?id|customer[_-]?id|member[_-]?id)/i,
   code: /(?:invite|invite[_-]?code|access[_-]?code|referral[_-]?code)/i,
   email: /email/i,
@@ -79,6 +83,11 @@ export interface ScrubOptions {
  */
 export interface ScrubbableEvent {
   message?: unknown;
+  /** The route or operation name; a raw path can carry an email. */
+  transaction?: unknown;
+  tags?: unknown;
+  /** Where `captureMessage` with parameters puts its template and values. */
+  logentry?: { message?: unknown; params?: unknown };
   request?: {
     url?: unknown;
     headers?: unknown;
@@ -86,7 +95,13 @@ export interface ScrubbableEvent {
     query_string?: unknown;
     data?: unknown;
   };
-  exception?: { values?: Array<{ value?: unknown }> };
+  exception?: {
+    values?: Array<{
+      value?: unknown;
+      /** `vars` holds a frame's local variables (`includeLocalVariables`). */
+      stacktrace?: { frames?: Array<{ vars?: unknown }> };
+    }>;
+  };
   breadcrumbs?: Array<{ message?: unknown; data?: unknown }>;
   extra?: unknown;
   contexts?: unknown;
@@ -100,6 +115,25 @@ export interface Scrubber {
   scrubSentryEvent: <T extends ScrubbableEvent>(event: T) => T;
   /** Scrub an arbitrary value, using `key` as the first and strongest signal. */
   scrubValue: (value: unknown, key?: string) => unknown;
+}
+
+const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
+
+/**
+ * The byte length of a binary value — a Buffer, TypedArray, DataView or
+ * ArrayBuffer, or the `{ type: 'Buffer', data: [...] }` shape a Buffer
+ * takes once serialised — or `undefined` for anything else.
+ */
+function binaryLength(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') {
+    return (value as ArrayBuffer).byteLength;
+  }
+  const shaped = value as { type?: unknown; data?: unknown };
+  if (shaped.type === 'Buffer' && Array.isArray(shaped.data)) return shaped.data.length;
+  return undefined;
 }
 
 export function createScrubber(options: ScrubOptions = {}): Scrubber {
@@ -157,6 +191,11 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     if (typeof value === 'string') return redactString(value);
     if (typeof value === 'number') return value;
 
+    // Bytes are not text to sweep: a Buffer walked as an object becomes
+    // `{"0":97,"1":64,…}`, which decodes straight back to the payload.
+    const bytes = binaryLength(value);
+    if (bytes !== undefined) return `[binary:${bytes} bytes]`;
+
     // `instanceof` alone is unreliable across realms (RN bridges,
     // Electron contexts, vm), so check the internal tag too — a missed
     // Error silently becomes `{}`.
@@ -188,8 +227,18 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
 
     if (typeof value === 'object') {
       const out: Record<string, unknown> = {};
+      // Keys are swept too — a map keyed by email ships its keys. Two keys
+      // that redact alike get `#2`, `#3`… rather than overwrite each other.
+      const nextSuffix = new Map<string, number>();
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = scrubValue(v, k, depth + 1);
+        let outKey = redactString(k);
+        if (hasOwn(out, outKey)) {
+          let n = nextSuffix.get(outKey) ?? 2;
+          while (hasOwn(out, `${outKey}#${n}`)) n++;
+          nextSuffix.set(outKey, n + 1);
+          outKey = `${outKey}#${n}`;
+        }
+        out[outKey] = scrubValue(v, k, depth + 1);
       }
       return out;
     }
@@ -198,15 +247,37 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     return undefined;
   }
 
+  /**
+   * The `[[key, value]]` form of `query_string`: each value is judged by
+   * its own key, as it would be in an object.
+   */
+  function scrubQueryPairs(pairs: unknown[]): unknown[] {
+    return pairs.map((pair) =>
+      Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string'
+        ? [redactString(pair[0]), scrubValue(pair[1], pair[0], 1)]
+        : scrubValue(pair, 'query_string', 1),
+    );
+  }
+
   function scrubSentryEvent<T extends ScrubbableEvent>(event: T): T {
     if (typeof event.message === 'string') {
       event.message = redactString(event.message);
+    }
+    if (typeof event.transaction === 'string') {
+      event.transaction = redactString(event.transaction);
+    }
+    if (event.tags) event.tags = scrubValue(event.tags, 'tags');
+    if (event.logentry) {
+      const log = event.logentry;
+      if (typeof log.message === 'string') log.message = redactString(log.message);
+      if (log.params !== undefined) log.params = scrubValue(log.params, 'params');
     }
 
     if (event.request) {
       const req = event.request;
       if (typeof req.url === 'string') req.url = redactString(req.url);
       if (typeof req.query_string === 'string') req.query_string = redactString(req.query_string);
+      else if (Array.isArray(req.query_string)) req.query_string = scrubQueryPairs(req.query_string);
       else if (req.query_string) req.query_string = scrubValue(req.query_string, 'query_string');
       if (req.headers) req.headers = scrubValue(req.headers, 'headers');
       if (req.cookies) req.cookies = '[redacted]';
@@ -218,6 +289,9 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     if (event.exception?.values) {
       for (const ex of event.exception.values) {
         if (typeof ex.value === 'string') ex.value = redactString(ex.value);
+        for (const frame of ex.stacktrace?.frames ?? []) {
+          if (frame.vars) frame.vars = scrubValue(frame.vars, 'vars');
+        }
       }
     }
 
