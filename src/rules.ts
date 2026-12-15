@@ -191,17 +191,25 @@ export const defaultRules: SweepRule[] = [
     minValueLength: 4,
   }),
 
+  // `%40` is `@` percent-encoded, as it arrives in a URL or query string.
+  // Every part is bounded (RFC 5321's 64 and 253) and there is no leading
+  // `\b`: unbounded, 40k characters of `a.` took 0.8 s to sweep, because
+  // each start position rescanned the rest of the input.
   {
     name: 'email',
-    // `%40` is `@` percent-encoded, as it arrives in a URL or query string.
-    pattern: String.raw`\b[A-Z0-9._%+-]+(?:@|%40)[A-Z0-9.-]+\.[A-Z]{2,}\b`,
+    pattern: String.raw`[A-Z0-9._%+-]{1,64}(?:@|%40)[A-Z0-9.-]{1,253}\.[A-Z]{2,24}\b`,
     replace: () => '[email:redacted]',
   },
 
+  // A JWT starts a run of base64url characters, so it is tried once per
+  // run. A `\b` start fired after every `-` inside one long run, and each
+  // start rescanned the run: 80k characters took 1.6 s. The character
+  // before the token is matched rather than looked behind at (lookbehind
+  // is missing from older Safari), so `replace` puts it back.
   {
     name: 'jwt',
-    pattern: String.raw`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`,
-    replace: () => '[token:redacted]',
+    pattern: String.raw`(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`,
+    replace: (match) => `${/^[A-Za-z0-9_-]/.test(match) ? '' : match[0]}[token:redacted]`,
   },
 
   {
