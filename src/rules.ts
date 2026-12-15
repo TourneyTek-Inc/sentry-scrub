@@ -1,28 +1,8 @@
 /**
- * Value-level sweep rules.
- *
- * Every rule is compiled into ONE combined regex applied in a SINGLE
- * pass — never a chain of `.replace()` calls. Two reasons, both of which
- * were found the hard way:
- *
- *   1. Sequential replaces rescan their own output. `[token:redacted]`
- *      got re-matched by the key=value rule and mangled into
- *      `[token=[redacted]`.
- *   2. Neither ordering is safe. Running key=value first turns
- *      `Authorization: Bearer abc123` into `Authorization=[redacted]
- *      abc123` — the value pattern stops at the space, so the token
- *      itself survives. Running the token patterns first hits problem 1.
- *
- * A single pass consumes each match exactly once and never rescans, so
- * rule order only decides which rule wins on overlap, never correctness.
- * Order is most-specific-first: the key=value branches lead because they
- * must swallow an optional `Bearer ` prefix along with the value.
- *
- * Rules are combined with NAMED capture groups rather than positional
- * ones. The positional version worked, but the group index of each rule
- * depended on how many groups every earlier rule declared — so adding a
- * rule silently shifted the callback's arguments. Named groups make a
- * user-supplied rule impossible to get wrong that way.
+ * Value-level sweep rules, compiled into ONE regex applied in a single
+ * pass — never a chain of `.replace()` calls — with NAMED capture groups.
+ * Why both, and why every rule must stay linear: README.md, "The design
+ * decisions that matter".
  */
 
 export interface SweepRule {

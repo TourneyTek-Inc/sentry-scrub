@@ -1,0 +1,19 @@
+# Dependency updates. security-scan.yml leaves dependency advisories to
+# Dependabot, so this file is what does that.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dev-dependencies:
+        dependency-type: development
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Only the generated runner-watchdog.yml uses it: regenerate that
+      # file from its template rather than bump it here.
+      - dependency-name: actions/github-script
