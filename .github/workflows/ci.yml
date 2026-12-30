@@ -16,8 +16,8 @@ concurrency:
 
 jobs:
   test:
-    # Holds no secret and no id-token, so it may use the shared runner.
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["ubuntu-latest"]') }}
+    # Always GitHub-hosted, because this repository is public.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
