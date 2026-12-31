@@ -13,8 +13,8 @@ const securityScan = read('.github/workflows/security-scan.yml');
 
 describe('#7 #14 the release job', () => {
   it('runs GitHub-hosted, where npm trusted publishing works', () => {
-    expect(release).toMatch(/^\s*runs-on: ubuntu-latest\s*$/m);
-    expect(release).not.toMatch(/runs-on:.*CI_RUNS_ON/);
+    const runsOn = release.match(/^\s*runs-on:.*$/gm);
+    expect(runsOn?.map((line) => line.trim())).toEqual(['runs-on: ubuntu-latest', 'runs-on: ubuntu-latest']);
   });
 
   it('runs only for a tag, and always checks the tag against package.json', () => {
@@ -29,6 +29,18 @@ describe('#7 #14 the release job', () => {
 
   it('never sets registry-url, which makes npm skip the OIDC exchange', () => {
     expect(release).not.toMatch(/^\s*registry-url:/m);
+  });
+});
+
+describe('#15 finding 11: the job that can publish', () => {
+  const [before, publish] = release.split(/^  publish:$/m);
+
+  it('is the only one that can, and runs no code from the repo or its dependencies', () => {
+    expect(before).not.toMatch(/^\s*id-token:/m);
+    expect(publish).toMatch(/^    permissions:\n(?:\s*#.*\n)*\s+id-token: write$/m);
+    expect(publish).toContain('needs: build');
+    expect(publish).not.toMatch(/npm (?:ci|install|run|exec)|actions\/checkout/);
+    expect(publish).toMatch(/npm publish \.\/package\/\*\.tgz .*--ignore-scripts/);
   });
 });
 

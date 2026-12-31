@@ -7,8 +7,6 @@ import { createScrubber, defaultRules, keyValueRule, redactString } from '../ind
  * of the string from every start position. On 84c05ad `a.` took about
  * 0.8 s and the JWT shape about 0.4 s; linear, each takes a few ms.
  *
- * Every rule needs its own worst case here: a new shape is a new way to
- * be slow.
  *
  * The budget is generous on purpose (CI runners are slower than a
  * laptop): it is there to catch quadratic growth, not to benchmark.
@@ -18,7 +16,19 @@ const BUDGET_MS = 200;
 
 const repeat = (unit: string) => unit.repeat(Math.ceil(N / unit.length)).slice(0, N);
 
+/**
+ * Each shape is aimed at a rule that exists today. A new rule needs its
+ * own: repeat the characters that rule repeats, and stop just short of a
+ * match. Without one, a slow rule passes this file.
+ */
 const adversarial: Record<string, string> = {
+  'provider keys, one short': repeat('sk-proj-abc ghp_abc xoxb-abc AKIAABC '),
+  'an OpenAI key of dashes': 'sk-proj-' + repeat('-'),
+  'OpenAI prefixes in a run': repeat('sk-proj-'),
+  'a GitHub token that never ends': repeat('ghp_abc_'),
+  'Slack prefixes in a run of dashes': repeat('xoxb-----'),
+  'a Slack token of dashes': 'xoxb-' + repeat('-'),
+  'AWS prefixes in a run': repeat('AKIA'),
   'a.': repeat('a.'),
   'word characters': repeat('a'),
   'a-a-': repeat('a-'),
@@ -124,17 +134,15 @@ describe('#5 the sweep runs in linear time', () => {
     expect(ms).toBeLessThan(BUDGET_MS);
   });
 
-  it('stays linear with consumer key=value rules added', () => {
-    for (const [name, input] of Object.entries(adversarial)) {
-      const ms = bestOf3(() => consumer.redactString(input));
-      expect(ms, name).toBeLessThan(BUDGET_MS);
-    }
+  it.each(Object.entries(adversarial))('and with consumer key=value rules added: %s', (_name, input) => {
+    const ms = bestOf3(() => consumer.redactString(input));
+    expect(ms).toBeLessThan(BUDGET_MS);
   });
 });
 
 describe('the sweep is quick to compile', () => {
   // A key's lookahead repeated in each form of value made the first call
-  // take a second in Node. It takes about 10 ms; an app waits for it once.
+  // take a second in Node. It takes about 20 ms; an app waits for it once.
   it('answers its first call within budget', () => {
     const start = Date.now();
     createScrubber().redactString('first call');

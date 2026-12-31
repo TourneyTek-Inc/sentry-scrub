@@ -3,6 +3,26 @@
 All notable changes to this project are documented here. This project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.2.0 — 2026-12-31
+
+Fixes findings 1 to 14, 16 and 17 of
+[#15](https://github.com/TourneyTek-Inc/sentry-scrub/issues/15). No public
+API was removed or renamed, and every default rule keeps its name and place.
+
+### Added
+
+- `scrubSentrySpan`, for `beforeSendSpan`, and the same method on what
+  `createScrubber` returns. The README's Tracing section says which Sentry
+  hook takes which function.
+- A default rule named `connectionPassword`. If you pick rules out of
+  `defaultRules` by name, add this one.
+
+### Changed
+
+- `scrubSentryEvent` also scrubs a transaction's `spans`.
+- A number under an `email` key is kept only when the key names a count
+  (`emailCount`).
+
 ## 1.1.0 — 2026-12-15
 
 Fixes every finding of the November 2026 review
