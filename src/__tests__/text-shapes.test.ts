@@ -127,6 +127,8 @@ describe('a quoted value is redacted whole, however long and however it is quote
     expect(redactString(`<a href="/r?token=x"title="password: abc123xyz">`)).toBe(
       '<a href="/r?token=[redacted]"title="password=[redacted]">',
     );
+    expect(redactString(String.raw`password="C:\\" - token: "abc123xyz"`)).toBe('password="[redacted]" - token: "[redacted]"');
+    expect(redactString(`token=x"password":"abc123xyz"`)).toBe('token=[redacted]"password":"[redacted]"');
     expect(redactString('user_id[password]=abcdefgh!abc123xyz')).toBe('user_id[password]=[redacted]');
   });
 

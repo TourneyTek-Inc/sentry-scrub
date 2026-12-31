@@ -194,6 +194,67 @@ describe('#5 a header value is redacted to its end', () => {
     }
   });
 
+  it('redacts both of two fields, however they are laid out', () => {
+    const both = [
+      // Lines inside stringified JSON: the line break is a backslash and a letter.
+      String.raw`{"msg":"X-Forwarded-For: 1.2.3.4\r\nX-Api-Key: S3CRET\r\nHost: x"}`,
+      String.raw`{"msg":"Authorization: Basic abc=\r\nX-Api-Key: S3CRET"}`,
+      String.raw`{"msg":"Authorization: Bearer abcdef\r\nX-Api-Key: S3CRET"}`,
+      String.raw`{"msg":"token_type: bearer\naccess_token: S3CRET"}`,
+      String.raw`{"msg":"password: abc\ntoken: S3CRET"}`,
+      String.raw`{"msg":"password: abc\ntoken:S3CRET"}`,
+      String.raw`{"msg":"password=abc\ntoken=S3CRET"}`,
+      String.raw`{"msg":"password = abc\ntoken = S3CRET"}`,
+      String.raw`{"msg":"client_ip=1.2.3.4\nauthorization=Bearer S3CRET"}`,
+      String.raw`{"msg":"password=abc\ntoken=\"S3CRET S3CRET\""}`,
+      // Not a line break: a Windows domain and a user named nick.
+      String.raw`password: CORP\nick:S3CRET`,
+      String.raw`{"msg":"x-forwarded-for: 1.2.3.4\nx-real-ip: 203.0.113.77"}`,
+      // A Java map.
+      '{Cookie=a=1; b=2, Authorization=Bearer S3CRET}',
+      '{Cookie=a=1; b=2, Accept=*/*, Authorization=Basic S3CRET==}',
+      '{x-forwarded-for=1.2.3.4, Authorization=Bearer S3CRET}',
+      '{x-signature=abc, Accept=*/*, Authorization=Bearer S3CRET}',
+      // An empty field, then one of ours.
+      'X-Real-IP: \nX-User-Id: S3CRET99',
+      'Cookie:\ninvite_code: S3CRET',
+      'x-real-ip= Authorization="Bearer S3CRET"',
+      'cookie = \npassword = S3CRET',
+      'client_ip = \nclient_secret = S3CRET',
+      // A config file.
+      'signature = abc\napi_key = S3CRET',
+      'cookie_name = sid\naccess_token = S3CRET',
+      'authorization = abc\nuser_id = S3CRET99',
+      // A log line of `name=value`, its values bare.
+      'signature=abc Authorization=Bearer S3CRET',
+      'cookieName=sid authorization=Bearer S3CRET',
+      'cookie= Authorization=Bearer S3CRET',
+      'token= Authorization="Bearer S3CRET"',
+      'map[cookie: Authorization:Bearer S3CRET]',
+      'uid= access_token=S3CRET',
+      'cookie:\nAuthorization:Bearer S3CRET',
+      'cookie= Authorization="Bearer S3CRET"',
+      'token:  Authorization: Bearer S3CRET',
+      // One item of a cookie already redacted, or empty: the rest still is not ours to skip.
+      'cookie: token=[redacted]; sid=S3CRET',
+      'cookie: token= ; sid=S3CRET',
+      String.raw`{"log":"cookie: \ntoken: S3CRET"}`,
+      String.raw`{"log":"token: \r\naccess_token: S3CRET"}`,
+      // Addresses with only a space, or nothing, between them.
+      'x-forwarded-for: 203.0.113.77 203.0.113.78',
+      'x-forwarded-for: , 203.0.113.77',
+    ];
+    for (const text of both) {
+      const once = redactString(text);
+      expect(once, text).not.toMatch(/S3CRET|203\.0/);
+      expect(redactString(once), `${text}, swept twice`).toBe(once);
+    }
+    expect(redactString(both[0]!)).toBe(String.raw`{"msg":"X-Forwarded-For=[redacted]\r\nX-Api-Key=[redacted]\r\nHost: x"}`);
+    expect(redactString(String.raw`password=abc\new`)).toBe('password=[redacted]');
+    expect(redactString('Authorization: secret_abc:S3CRET')).toBe('Authorization=[redacted]');
+    expect(redactString('Authorization: OAuth oauth_token="a", oauth_nonce="b", oauth_verifier="S3CRET"')).toBe('Authorization=[redacted]');
+  });
+
   it('does not take the next key for a header', () => {
     expect(redactString('Invalid signature: token: abc123xyz')).toBe('Invalid signature: token=[redacted]');
     expect(redactString('signature: "password":"abc123xyz"')).toBe('signature: "password":"[redacted]"');

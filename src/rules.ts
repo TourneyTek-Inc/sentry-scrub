@@ -121,7 +121,7 @@ const HEADER_KEYS = [
   'authorization',
   'signature',
   // RFC 7239's `Forwarded: for=…`. The word alone is ordinary English.
-  String.raw`forwarded(?=[^\r\n]{1,24}?(?:for|by|host|proto)(?:=|${PCT}3D))`,
+  String.raw`forwarded(?![_\s-]?for)(?=[^\r\n]{1,24}?(?:for|by|host|proto)(?:=|${PCT}3D))`,
 ].join('|');
 
 /** Names a visitor's address travels under, alone or in a list (`203.0.113.7, 10.0.0.1`). */
@@ -163,32 +163,49 @@ const KEY_SUFFIX = (() => {
   return String.raw`(?:(?!${otherWord}|${count})(?:${dotted}|[\w-]{1,40})(?!:\d{1,6}(?:\/|:\d{1,6}(?![\w-]))))?`;
 })();
 
+const ANY_SECRET = [SECRET_KEYS, COOKIE_KEYS, HEADER_KEYS, ADDRESS_KEYS].join('|');
+const ANY_IDENTIFIER = anyOf([...IDENTIFIER_KEYS, ...CODE_KEYS]);
+
 /**
  * Another key, right here. Only the names redacted anyway are looked for,
  * so a key found this way is always caught on its own.
  */
-const nextKey = (keys: string, separator = SEPARATOR) =>
-  String.raw`["']?[\w-]{0,40}?(?:${keys})[\w.-]{0,40}["']?\s{0,8}${separator}`;
+const nextKey = (separator = SEPARATOR, identifiers = ANY_IDENTIFIER) =>
+  String.raw`["']?(?:[\w-]{0,40}?(?:${ANY_SECRET})[\w.-]{0,40}|(?:[\w-]{0,30}[_-])?(?:${identifiers}))["']?\s{0,8}${separator}`;
+
+/** Whitespace and line breaks, plain, encoded, or escaped inside stringified JSON. */
+const BLANK = String.raw`(?:\s|\+|${PCT}(?:20|0[9AD])|\\{1,7}[nrt])*`;
+/** The words that come before a credential in an `Authorization` header. */
+const SCHEME = 'Bearer|Basic|Digest|Token|Negotiate';
+/** A credential, or what an earlier sweep made of one, unless that was an item of a cookie list. */
+const CREDENTIAL = String.raw`(?:(?:${SCHEME})\s|\[(?:\w{1,16}:)?redacted\](?!["']?\s{0,8};))`;
 
 /**
- * Not an empty key with another on the next line: in a form or a header
- * dump, `Token:` must not take `Password` for its value and leave the
- * password behind.
+ * Not an empty key with another after it: in a form or a header dump,
+ * `Token:` must not take the `Password` of the next line for its value
+ * and leave the password behind.
  *
  * Stands once, before the value. Repeated in each form a value can take,
  * it made Node spend a second compiling the sweep.
  */
-const notEmpty = (keys: string, separator = SEPARATOR) =>
-  String.raw`(?!${SEPARATOR}(?:[^\S\r\n]|\+|${PCT}(?:20|09))*(?:[\r\n]|${PCT}0[AD])${SPACE}${nextKey(keys, separator)})`;
-const ANY_SECRET = [SECRET_KEYS, COOKIE_KEYS, HEADER_KEYS, ADDRESS_KEYS].join('|');
-const SECRET_NOT_EMPTY = notEmpty(ANY_SECRET);
+const notBefore = (next: string) => `(?!${SEPARATOR}${next})`;
+
+/** An address or an identifier never holds a name, so any key after it is the next one. */
+const ADDRESS_NOT_EMPTY = notBefore(BLANK + nextKey());
+/** A secret may (`password=token=x`), so the next key has to be on a line of its own, or be a credential. */
+const SECRET_NOT_EMPTY = notBefore(
+  String.raw`(?:(?:[^\S\r\n]|\+|${PCT}(?:20|09))*(?:[\r\n]|${PCT}0[AD]|\\{1,7}[nr])${BLANK}${nextKey()}` +
+    String.raw`|${SPACE}authorization["']?\s{0,8}[:=]\s{0,8}["']?${CREDENTIAL})`,
+);
 /**
- * The same for a header, on its own line too (`Invalid signature: token: …`).
- * Only `Name:` starts the next one: `name=` is a cookie, or one part of a
- * signature. A quote that does not close after the name opens the value.
+ * After a header only `Name: `, `name = ` or `name=Bearer ` starts the
+ * next one: `name=` is a cookie, or one part of a signature. A quote that
+ * does not close after the name opens the value.
  */
-const HEADER_NOT_EMPTY =
-  String.raw`(?!${SEPARATOR}${SPACE}(?=["'][\w.-]{1,90}["']|[\w-])${nextKey(ANY_SECRET, ':')})`;
+const HEADER_SEPARATOR = String.raw`(?:\s=|[:=](?=\s[^;]|["']?${CREDENTIAL})|:(?=["'\s\[]))`;
+const HEADER_NOT_EMPTY = notBefore(
+  String.raw`${BLANK}(?=["'][\w.-]{1,90}["']|[\w-])${nextKey(HEADER_SEPARATOR)}`,
+);
 
 /* ------------------------------------------------------------------ *
  * Replacing
@@ -257,7 +274,7 @@ export function keyValueRule(config: {
 }): SweepRule {
   const { name, keys, placeholder, minValueLength = 8, valueChars = '[A-Za-z0-9_-]' } = config;
   const keyAlternation = anyOf(keys);
-  const nextKeys = [ANY_SECRET, anyOf([...IDENTIFIER_KEYS, ...CODE_KEYS, ...keys])].join('|');
+  const identifiers = anyOf([...IDENTIFIER_KEYS, ...CODE_KEYS, ...keys]);
   const quotedRun = `${valueChars}{${minValueLength},${Math.max(minValueLength, MAX_QUOTED)}}`;
   const value = [
     `"${quotedRun}"`,
@@ -270,7 +287,7 @@ export function keyValueRule(config: {
     name,
     pattern:
       String.raw`(?:\b|${AFTER_ENCODED})(?<${name}Key>${SNAKE_PREFIX}(?:${keyAlternation}))` +
-      `${KEY_CLOSE}${SPACE}${notEmpty(nextKeys)}${SEPARATOR}${SPACE}(?:${value})`,
+      `${KEY_CLOSE}${SPACE}${notBefore(BLANK + nextKey(SEPARATOR, identifiers))}${SEPARATOR}${SPACE}(?:${value})`,
     replace: keyValueReplacer(placeholder),
   };
 }
@@ -284,7 +301,7 @@ function valueEnd(level: number): { end: string; closing: string } {
   // A quote ends a value unless more of the value follows it, as in
   // Python's `token=b'…'` or the apostrophe `encodeURIComponent` leaves.
   // In `href="?token=x"title="…"` what follows is the next attribute.
-  const end = String.raw`(?:[\s,;&]|["'](?:(?![\w%-])|(?=[\w:-]{1,32}=["'])))`;
+  const end = String.raw`(?:[\s,;&]|["'](?:(?![\w%-])|(?=[\w:-]{1,32}["']?[:=]["'])))`;
   const closing = String.raw`[\]}]`;
   if (level === 0) return { end, closing };
   return {
@@ -293,6 +310,17 @@ function valueEnd(level: number): { end: string; closing: string } {
     closing: `(?:${closing}|${pct(level)}[57]D)`,
   };
 }
+
+/**
+ * After a backslash: the rest of a line break inside stringified JSON
+ * (`\r\n`, two letters each) and a key on the next line. Only a key whose
+ * value stands apart from it, `name: x`, `name = x` or `name="x y"`, needs
+ * the value before it to end here: `name=x` has no space to stop at, and
+ * is redacted along with it.
+ */
+const ESCAPED_BREAK =
+  String.raw`\\{0,6}[nr](?:\\{1,7}[nrt]|[^\S\r\n]){0,8}["']?[\w.-]{1,64}["']?` +
+  String.raw`(?::\s|\s{1,4}[:=]|=(?:\\{0,7}["']|(?:Bearer|Basic)\s))`;
 
 /**
  * An unquoted value, up to the delimiter that ends it. A closing bracket
@@ -306,7 +334,7 @@ function unquoted(level: number, delimiters = String.raw`\s,;&"'`): string {
   const { end, closing } = valueEnd(level);
   const trailing = `${closing}(?:${closing}){0,8}(?:${end}|$)`;
   return level === 0
-    ? String.raw`(?:[^${delimiters}\]}]|(?!${end}|${trailing})[\]}"'])+`
+    ? String.raw`(?:[^${delimiters}\]}\\]|\\(?!${ESCAPED_BREAK})|(?!${end}|${trailing})[\]}"'])+`
     : String.raw`(?:[^${delimiters}\]}%]|(?!${end}|${trailing})[\]}"'%])+`;
 }
 
@@ -328,7 +356,7 @@ function notALiteral(level: number): string {
  * where a string can end: `util.inspect` prints the `\"` inside one as `\\"`.
  */
 const stringBody = (q: string) =>
-  String.raw`[^${q}\\\r\n]*(?:(?:\\\\${q}(?!\s{0,8}(?:[,;:&}\])"']|$)|\s{1,8}[\w.-]{1,64}["']?[:=])|\\[\s\S])[^${q}\\\r\n]*)*${q}?`;
+  String.raw`[^${q}\\\r\n]*(?:(?:\\\\${q}(?!\s{0,8}(?:[,;:&}\])"']|$)|[\s|-]{1,8}[\w.-]{1,64}["']?[:=])|\\[\s\S])[^${q}\\\r\n]*)*${q}?`;
 /** A string whose quotes each carry `n` backslashes, up to the next quote with just as many. */
 const escapedString = (n: number, some: '+' | '*') =>
   String.raw`\\{${n}}"(?:\\{${n + 1},15}"|(?!\\{${n}}")[^"\r\n])${some}(?:\\{${n}}")?`;
@@ -380,7 +408,7 @@ const LEVELS = Array.from({ length: MAX_ENCODED }, (_, i) => i + 1);
 
 /** The separator and unquoted value of a secret, with an optional `Bearer `. */
 const SECRET_PAIR = [
-  String.raw`${PLAIN_SEPARATOR}${SPACE}${OPEN_QUOTE}?${notALiteral(0)}(?:Bearer\s+(?!${nextKey(ANY_SECRET)}))?${unquoted(0)}`,
+  String.raw`${PLAIN_SEPARATOR}${SPACE}${OPEN_QUOTE}?${notALiteral(0)}(?:Bearer\s+(?!${nextKey()}))?${unquoted(0)}`,
   ...LEVELS.map(
     (level) =>
       String.raw`${pctAt(level)}3[AD]${SPACE}${notALiteral(level)}(?:Bearer(?:\s|\+|${PCT}20)+)?${unquoted(level)}`,
@@ -395,11 +423,14 @@ const ENCODED_HEADERS = LEVELS.map(
 
 /** The separator and value of a header: its scheme, its first item, and the `; name=value` items after it. */
 const HEADER_PAIR = (() => {
-  // `Basic x`, or any one word before something that looks like a credential.
-  const scheme = String.raw`(?:(?:Bearer|Basic|Digest|Token|Negotiate)|[A-Z][\w-]{0,31}(?=\s+[^\s,;"']{0,128}[\d=_+/]))\s+(?!${nextKey(ANY_SECRET, ':')})`;
+  // `Basic x`, or any one word before something that looks like a
+  // credential. The credential may be on the next line; another key is not one.
+  const scheme =
+    String.raw`(?:(?:${SCHEME})|[A-Z][\w-]{0,31}(?=\s+[^\s,;"']{0,128}[\d=_+/]))` +
+    String.raw`(?:[^\S\r\n]+|[^\S\r\n]*[\r\n]\s*(?!${nextKey()}))(?!${nextKey(HEADER_SEPARATOR)})`;
   const named = String.raw`[\w.!$%*+^|~-]{1,128}=`;
   const items = (run: string) =>
-    String.raw`(?:${scheme})?(?:${named}"[^"\r\n]*"?|${run})(?:\s*[,;]\s*${named}(?:"[^"\r\n]*"?|${run})?)*`;
+    String.raw`(?:${scheme})?(?:${named}"[^"\r\n]*"?|${run})(?:\s*[,;]\s*${named}(?:"[^"\r\n]*"?|(?:(?:${SCHEME})[^\S\r\n]+)?${run})?)*`;
   return [
     // After `=` an `&` starts the next parameter; in a header it is part of the value.
     String.raw`=+(?![=>])${SPACE}${OPEN_QUOTE}?${notALiteral(0)}${items(unquoted(0))}`,
@@ -412,9 +443,9 @@ const HEADER_PAIR = (() => {
 const ADDRESS_PAIR = (() => {
   // As a proxy writes it: `203.0.113.7`, `2001:db8::1`, `[2001:db8::1]:4711`.
   const address = String.raw`(?:\[?(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-F]{0,4}:[0-9A-F]{0,4}:[0-9A-F:.]{0,40}(?:%[\w.-]{1,16})?)\]?(?::\d{1,5})?)`;
-  const more = String.raw`(?:\s*[,;]\s*(?:${address}|unknown\b))*`;
+  const more = String.raw`(?:(?:\s*[,;]\s*|[^\S\r\n]+)(?:${address}|unknown\b))*`;
   return [
-    String.raw`${PLAIN_SEPARATOR}${SPACE}${OPEN_QUOTE}?${notALiteral(0)}(?:${address}(?![^\s,;&"'\]})])|${unquoted(0)})${more}`,
+    String.raw`${PLAIN_SEPARATOR}${SPACE}${OPEN_QUOTE}?${notALiteral(0)}(?:(?:,\s*)?${address}(?![^\s,;&"'\]})])|${unquoted(0)})${more}`,
     ...ENCODED_HEADERS,
   ].join('|');
 })();
@@ -484,7 +515,7 @@ export const defaultRules: SweepRule[] = [
       `|(?:${named(SECRET_KEYS, SECRET_NOT_EMPTY)}|${named(`${COOKIE_KEYS}|${HEADER_KEYS}|${ADDRESS_KEYS}`, HEADER_NOT_EMPTY)})${ENCLOSED}` +
       `|${named(SECRET_KEYS, SECRET_NOT_EMPTY)}(?:${SECRET_PAIR})` +
       `|${named(`${COOKIE_KEYS}|${HEADER_KEYS}`, HEADER_NOT_EMPTY)}(?:${HEADER_PAIR})` +
-      `|${named(ADDRESS_KEYS, HEADER_NOT_EMPTY)}(?:${ADDRESS_PAIR}))`,
+      `|${named(ADDRESS_KEYS, ADDRESS_NOT_EMPTY)}(?:${ADDRESS_PAIR}))`,
     replace: keyValueReplacer('[redacted]'),
   },
 
