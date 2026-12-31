@@ -359,6 +359,7 @@ describe('#2 scrubSentrySpan', () => {
     const counts = { 'gen_ai.usage.input_tokens': 1200, 'gen_ai.usage.output_tokens.reasoning': 7, 'gen_ai.request.max_tokens': 4096 };
     expect(scrubSentrySpan({ data: { ...counts } }).data).toEqual(counts);
     expect(scrubSentryEvent({ contexts: { trace: { data: { ...counts } } } }).contexts.trace.data).toEqual(counts);
+    expect(scrubSentrySpan({ data: { 'ai.auth_token': 123456 } }).data).toEqual({ 'ai.auth_token': '[redacted]' });
     expect(scrubSentrySpan({ data: { refresh_token: 123456, tokens: [123456] } }).data).toEqual({
       refresh_token: '[redacted]',
       tokens: '[redacted]',

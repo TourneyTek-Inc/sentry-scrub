@@ -79,6 +79,14 @@ const adversarial: Record<string, string> = {
   'cookie header names': repeat('cookie: '),
   'addresses in brackets': 'x-forwarded-for: ' + repeat('[2001:db8::1]:47, '),
   'an address that never closes': repeat('client ip: [::'),
+  'a cookie header of quoted values': 'cookie: ' + repeat('="'),
+  'a cookie header of open braces': repeat('cookie: {'),
+  'a cookie header that runs on': 'cookie: a=1' + repeat(';\n a='),
+  'keys on every next line, never closed': repeat('token:\nx-'),
+  'dotted key names': repeat('token.a.b.c.d'),
+  'error names': repeat('tokenerr'),
+  'bearer after bearer': 'token: ' + repeat('bearer '),
+  'a connection path of @': repeat('a://b:c/@'),
   'strings with doubled backslashes': 'token="' + repeat('\\\\"'),
   'doubled backslashes and spaces': 'token="' + repeat('\\\\"        '),
   'strings escaped seven deep': repeat('token:\\\\\\\\\\\\\\"a'),
@@ -114,6 +122,17 @@ describe('#5 the sweep runs in linear time', () => {
       const ms = bestOf3(() => consumer.redactString(input));
       expect(ms, name).toBeLessThan(BUDGET_MS);
     }
+  });
+});
+
+describe('the sweep is quick to compile', () => {
+  // A key's lookahead repeated in each form of value made the first call
+  // take a second in Node. It takes about 10 ms; an app waits for it once.
+  it('answers its first call within budget', () => {
+    const start = Date.now();
+    createScrubber().redactString('first call');
+    createScrubber({ rules: [...defaultRules, keyValueRule({ name: 'first', keys: ['first'], placeholder: '[x]' })] }).redactString('a');
+    expect(Date.now() - start).toBeLessThan(BUDGET_MS);
   });
 });
 

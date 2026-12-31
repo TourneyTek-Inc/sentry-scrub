@@ -194,7 +194,7 @@ function binaryLength(value: unknown): string | undefined {
 }
 
 /** What an AI call used (`gen_ai.usage.input_tokens`): a number, and a token of another kind. */
-const AI_TOKEN_COUNT = /^(?:gen_)?ai\.[\w.]*token/i;
+const AI_TOKEN_COUNT = /^(?:gen_)?ai\.[\w.]*(?:tokens|time_to_first_token)/i;
 
 /** Who the visitor is: SDK 11 puts `user.id`, `user.name` and the rest on every span. */
 const SPAN_USER = /^(?:sentry\.)?(?:end)?user\./i;

@@ -73,6 +73,10 @@ const names: Record<string, { value?: string; keys: string[] }> = {
       'secrets',
       'apiKeys',
       'cookieHeader',
+      'token.value',
+      'tokens.primary',
+      'tokenIssued',
+      'secretIsolationKey',
     ],
   },
   '[redacted] ': { value: 'for=S3cr3tValue99', keys: ['forwarded', 'Forwarded'] },
@@ -116,6 +120,21 @@ describe('#5 a header value is redacted to its end', () => {
     ['set-cookie: sid=abc123xyz; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/', 'set-cookie=[redacted]'],
     ['x-forwarded-for: 203.0.113.7, unknown, 2001:db8::1', 'x-forwarded-for=[redacted]'],
     ['x-forwarded-for: [2001:db8::7334]:4711, 203.0.113.77:99', 'x-forwarded-for=[redacted]'],
+    ['x-forwarded-for: 1.2.3.4, [203.0.113.77]:80', 'x-forwarded-for=[redacted]'],
+    ["x-forwarded-for: [::1, '203.0.113.77']", 'x-forwarded-for=[redacted]'],
+    ['clientIp: [2001:db8::1 203.0.113.77]', 'clientIp=[redacted]'],
+    ['signature: [12:30:45, abc123xyz]', 'signature=[redacted]'],
+    // The next field is not one more address.
+    ['client_ip=[::1]:5000, session_token=abc123xyz', 'client_ip=[redacted], session_token=[redacted]'],
+    ['x-forwarded-for: [::1], tokens=[abc123xyz, def456uvw]', 'x-forwarded-for=[redacted], tokens=[redacted]'],
+    ['client_ip=1.1.1.1, plan=pro', 'client_ip=[redacted], plan=pro'],
+    // A cookie header may quote a value, start with one, or run on to the next line.
+    ['set-cookie: id="abc", session=abc123xyz; Path=/', 'set-cookie=[redacted]'],
+    ['cookie: a="x" ; session=abc123xyz', 'cookie=[redacted]'],
+    ['cookie: a=1;\r\n session=abc123xyz', 'cookie=[redacted]'],
+    ['cookie: prefs={"a":"b", "c":1}; session=abc123xyz', 'cookie=[redacted]'],
+    ['cookie: "a=1"; session=abc123xyz', 'cookie: "[redacted]'],
+    ['cookie: {"a":1}; session=abc123xyz', 'cookie=[redacted]'],
     ['forwarded: for="[2001:db8::1]:47011";proto=https, for=203.0.113.7', 'forwarded=[redacted]'],
     ['Authorization: Basic dXNlcjpwYXNz', 'Authorization=[redacted]'],
     ['authorization: Digest username="bob", realm="x", response="6629fae4"', 'authorization=[redacted]'],
@@ -132,6 +151,12 @@ describe('#5 a header value is redacted to its end', () => {
     );
   });
 
+  it('keeps the rest of a sentence about a cookie', () => {
+    expect(redactString('Failed to set cookie: domain mismatch for route /api/login status=400')).toBe(
+      'Failed to set cookie=[redacted] mismatch for route /api/login status=400',
+    );
+  });
+
   it('stops a cookie header at the quote around it', () => {
     expect(redactString(`curl -H 'Cookie: a="x y"; sid=abc123xyz' https://example.com`)).toBe(
       `curl -H 'Cookie=[redacted]' https://example.com`,
@@ -143,7 +168,9 @@ describe('#5 a header value is redacted to its end', () => {
     for (const text of ['max_tokens=4096', 'token_count: 5', '{"input_tokens":1200,"passwords":3}', 'tokens%3D12']) {
       expect(redactString(text)).toBe(text);
     }
-    expect(redactString('token=123456 password1=123456')).toBe('token=[redacted] password1=[redacted]');
+    for (const text of ['token=123456', 'password1=123456', 'password_new=12345678', 'passwordRepeat=24681357', 'token_code=123456']) {
+      expect(redactString(text), text).toMatch(/=\[redacted\]$/);
+    }
   });
 
   it('keeps words that only begin like a secret name, and the properties of one', () => {
@@ -153,8 +180,34 @@ describe('#5 a header value is redacted to its end', () => {
       'secretary: Jane Doe',
       'color={on ? tokens.colors.gold : tokens.colors.muted}',
       `if (token.kind === 'op') return`,
+      'TokenExpiredError: jwt expired',
+      'JsonWebTokenError: invalid signature',
+      'AuthorizationError: not allowed',
+      'http://token-service:3000/v1/users failed 502',
+      'http://cookie-service:8080/v1/users failed 502',
+      'not authorized to perform: secretsmanager:GetSecretValue on resource',
+      'passwordless: yes',
+      'at parse (/app/cookie-parser.js:12:34)',
+      'at tokenHelper:12:5',
     ]) {
       expect(redactString(text)).toBe(text);
+    }
+  });
+
+  it('does not take the next key for a header', () => {
+    expect(redactString('Invalid signature: token: abc123xyz')).toBe('Invalid signature: token=[redacted]');
+    expect(redactString('signature: "password":"abc123xyz"')).toBe('signature: "password":"[redacted]"');
+    expect(redactString('signature: "token: abc123xyz def"')).toBe('signature: "[redacted]"');
+  });
+
+  it('does not take the key after `bearer` for a token', () => {
+    expect(redactString('token_type=bearer refresh_token=abc123xyz')).toBe('token_type=[redacted] refresh_token=[redacted]');
+    expect(redactString('token_type: bearer\npassword: abc123xyz')).toBe('token_type=[redacted]\npassword=[redacted]');
+    expect(redactString('token_type=bearer "password":"abc123xyz"')).toBe('token_type=[redacted] "password":"[redacted]"');
+    expect(redactString('authorization: Basic\nX-Api-Key: abc123xyz')).toBe('authorization=[redacted]\nX-Api-Key=[redacted]');
+    // Anything else after it is the token.
+    for (const text of ['token: Bearer abc123xyz', 'authorization: Bearer sid=abc123xyz', 'authorization: Bearer me:abc123xyz']) {
+      expect(redactString(text), text).toMatch(/^\w+=\[redacted\]$/);
     }
   });
 
@@ -164,6 +217,20 @@ describe('#5 a header value is redacted to its end', () => {
     expect(redactString('user_id:\n  password: abc123xyz')).toBe('user_id:\n  password=[redacted]');
     expect(redactString('secret:\n  "password": "abc123xyz"')).toBe('secret:\n  "password": "[redacted]"');
     expect(redactString('token=\npassword=abc123xyz')).toBe('token=\npassword=[redacted]');
+    expect(redactString('API_KEY=\nDB_PASSWORD= abc123xyz')).toBe('API_KEY=\nDB_PASSWORD=[redacted]');
+    expect(redactString('user_id:\ninvite_code: ABC123')).toBe('user_id:\ninvite_code=[code:redacted]');
+    // A next line that is no key of ours is the value, whatever it looks like.
+    for (const text of [
+      'Cookie:\n  session=abc123xyz',
+      'Stripe-Signature:\n  t=1700000000,v1=abc123xyz',
+      "{ headers:\n   { cookie:\n      'session=abc123xyz; theme=dark' } }",
+      "password:\n   'plan: abc123xyz'",
+      'password:\nabc123xyz: rejected',
+      'API_KEY=\nDB_PASS=abc123xyz',
+      'Cookie:\n  auth_token=q; session=abc123xyz',
+    ]) {
+      expect(redactString(text), text).not.toContain('abc123xyz');
+    }
     // The value itself may be on the next line, base64 padding and all.
     expect(redactString('password:\n  YWJjMTIz==\nnext')).toBe('password=[redacted]\nnext');
   });

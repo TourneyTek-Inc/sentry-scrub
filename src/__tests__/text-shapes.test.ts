@@ -122,6 +122,14 @@ describe('a quoted value is redacted whole, however long and however it is quote
     expect(redactString('password="hunter 2\nat foo')).toBe('password="[redacted]\nat foo');
   });
 
+  it('ends a value at the quote that closes it', () => {
+    expect(redactString(String.raw`password="C:\\" secret="abc123xyz" x`)).toBe('password="[redacted]" secret="[redacted]" x');
+    expect(redactString(`<a href="/r?token=x"title="password: abc123xyz">`)).toBe(
+      '<a href="/r?token=[redacted]"title="password=[redacted]">',
+    );
+    expect(redactString('user_id[password]=abcdefgh!abc123xyz')).toBe('user_id[password]=[redacted]');
+  });
+
   it('redacts JSON stringified two and three times', () => {
     let text = JSON.stringify({ password: 'hun"ter 2', plan: 'pro' });
     for (let i = 0; i < 3; i++) {
@@ -163,6 +171,9 @@ describe('#7 a password inside a connection address', () => {
     ['postgres://admin:hun@ter2@localhost/db', 'postgres://[redacted]@localhost/db'],
     ['redis://:hun/ter2@localhost:6379', 'redis://[redacted]@localhost:6379'],
     ['postgres://admin:h@n/ter2@localhost/db', 'postgres://[redacted]@localhost/db'],
+    ['postgres://admin:hunter2/@localhost/db', 'postgres://[redacted]@localhost/db'],
+    // An `@` right after a slash starts a path: an npm scope, a handle.
+    ['https://admin:hunter2@registry.example.com/@scope/pkg', 'https://[redacted]@registry.example.com/@scope/pkg'],
     ['smtp://me@example.com:hunter2@localhost:25', 'smtp://[redacted]@localhost:25'],
     ['postgres://admin:123456@localhost/db', 'postgres://[redacted]@localhost/db'],
     ['postgres:\\/\\/admin:hunter2@localhost\\/db', 'postgres:\\/\\/[redacted]@localhost\\/db'],
