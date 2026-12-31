@@ -19,12 +19,26 @@ export interface KeyPatterns {
   email: RegExp;
 }
 
+/**
+ * Names matched against object keys only. The same names written inside
+ * a message (`password=…`) are matched by `SECRET_KEYS` and
+ * `defaultRules` in rules.ts. Add a new name in both files, or it is
+ * redacted in one form and sent in the other.
+ */
 export const defaultKeys: KeyPatterns = {
-  // The client-IP headers a proxy adds (`x-forwarded-for`, `x-real-ip`,
+  // The second half are the names a visitor's address travels under: the
+  // headers a proxy adds (`x-forwarded-for`, `x-real-ip`,
   // `cf-connecting-ip`, `true-client-ip`, `x-vercel-proxied-for`,
-  // `forwarded`) carry the user's address.
-  secret:
-    /(?:token|secret|password(?![_-]?policy)|authorization|api[_-]?key|signature|cookie(?![_-]?consent)|forwarded[_-]?for|real[_-]?ip|client[_-]?ip|connecting[_-]?ip|proxied[_-]?for|^forwarded$)/i,
+  // `forwarded`) and the attributes of a span (`client.address`,
+  // `network.peer.address`, `net.sock.peer.addr`, `user.ip_address`).
+  secret: new RegExp(
+    [
+      'token|secret|password(?![_-]?policy)|authorization|api[_-]?key|signature|cookie(?![_-]?consent)',
+      '(?:forwarded|proxied)[_-]?for|^forwarded$|(?:real|connecting)[_-]?ip',
+      '(?:client|peer|remote)[._-]?(?:socket[._-]?)?(?:ip|addr)|ip[_-]?addr|^(?:sentry\\.)?user\\.ip$',
+    ].join('|'),
+    'i',
+  ),
   identifier: /(?:\buid\b|user[_-]?id|account[_-]?id|customer[_-]?id|member[_-]?id)/i,
   code: /(?:invite(?!r[_-]?name)|access[_-]?code|referral[_-]?code)/i,
   email: /email/i,
@@ -85,14 +99,35 @@ export interface ScrubbableEvent {
   exception?: {
     values?: Array<{
       value?: unknown;
-      /** `vars` holds a frame's local variables (`includeLocalVariables`). */
-      stacktrace?: { frames?: Array<{ vars?: unknown }> };
+      /**
+       * A frame's file is a full address for an inline script, query string
+       * and all. `vars` holds its local variables (`includeLocalVariables`).
+       */
+      stacktrace?: { frames?: Array<{ filename?: unknown; abs_path?: unknown; module?: unknown; vars?: unknown }> };
     }>;
   };
   breadcrumbs?: Array<{ message?: unknown; data?: unknown }>;
   extra?: unknown;
   contexts?: unknown;
+  /** The child spans of a transaction. */
+  spans?: unknown;
   user?: Record<string, unknown>;
+}
+
+/**
+ * The fields of a span this touches, in both shapes the SDKs use: a
+ * child span or lone span has `description` and `data`, a streamed span
+ * (SDK 11's default) has `name` and `attributes`.
+ */
+export interface ScrubbableSpan {
+  description?: unknown;
+  data?: unknown;
+  name?: unknown;
+  attributes?: unknown;
+  op?: unknown;
+  /** `ok`, or the message of the error that ended the span. */
+  status?: unknown;
+  links?: unknown;
 }
 
 export interface Scrubber {
@@ -100,6 +135,12 @@ export interface Scrubber {
   redactString: (value: string) => string;
   /** Scrub a Sentry event in place and return it. Safe for `beforeSend`. */
   scrubSentryEvent: <T extends ScrubbableEvent>(event: T) => T;
+  /**
+   * Scrub one span and return it. Safe for `beforeSendSpan`: it never
+   * throws and never returns null, because the SDK sends the ORIGINAL
+   * span when the hook does either. What cannot be scrubbed is blanked.
+   */
+  scrubSentrySpan: <T extends ScrubbableSpan>(span: T) => T;
   /** Scrub an arbitrary value, using `key` as the first and strongest signal. */
   scrubValue: (value: unknown, key?: string) => unknown;
 }
@@ -109,21 +150,73 @@ const SCRUB_ERROR = '[scrub-error]';
 
 const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
 
+/** What the SDK puts in place of everything past `normalizeMaxBreadth`, as one last entry. */
+const SDK_CUT_OFF = '[MaxProperties ~]';
+
+/** Fewer numbers than this under `0`, `1`, `2`… are a count per seat or table: too few bytes to hold an address. */
+const MIN_BYTES = 4;
+
+/** The size of a list of bytes, `1000+` when the SDK cut it off. */
+const countBytes = (count: number, last: unknown) => (last === SDK_CUT_OFF ? `${count - 1}+` : `${count}`);
+
 /**
- * The byte length of a binary value — a Buffer, TypedArray, DataView or
- * ArrayBuffer, or the `{ type: 'Buffer', data: [...] }` shape a Buffer
- * takes once serialised — or `undefined` for anything else.
+ * The byte length of a binary value, or `undefined` for anything else.
+ * Binary is a Buffer, TypedArray, DataView or ArrayBuffer; the
+ * `{ type: 'Buffer', data: [...] }` shape a Buffer takes once serialised;
+ * or `{ "0": 104, "1": 105, … }`, which is what the SDK has already made
+ * of a TypedArray by the time `beforeSend` sees it.
  */
-function binaryLength(value: unknown): number | undefined {
+function binaryLength(value: unknown): string | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
-  if (ArrayBuffer.isView(value)) return value.byteLength;
+  if (ArrayBuffer.isView(value)) return `${value.byteLength}`;
   const tag = Object.prototype.toString.call(value);
   if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') {
-    return (value as ArrayBuffer).byteLength;
+    return `${(value as ArrayBuffer).byteLength}`;
   }
-  const shaped = value as { type?: unknown; data?: unknown };
-  if (shaped.type === 'Buffer' && Array.isArray(shaped.data)) return shaped.data.length;
-  return undefined;
+  if (Array.isArray(value)) return undefined;
+
+  const shaped = value as Record<string, unknown>;
+  if (shaped.type === 'Buffer' && Array.isArray(shaped.data)) {
+    return countBytes(shaped.data.length, shaped.data[shaped.data.length - 1]);
+  }
+
+  if (!hasOwn(value, '0')) return undefined;
+  const names = Object.keys(value);
+  if (names.length < MIN_BYTES) return undefined;
+  for (let i = 0; i < names.length; i++) {
+    if (names[i] !== `${i}`) return undefined;
+    const byte = shaped[i];
+    if (i === names.length - 1 && byte === SDK_CUT_OFF) break;
+    // Down to -128: an Int8Array holds the same bytes, signed.
+    if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < -128 || byte > 255) return undefined;
+  }
+  return countBytes(names.length, shaped[names.length - 1]);
+}
+
+/** What an AI call used (`gen_ai.usage.input_tokens`): a number, and a token of another kind. */
+const AI_TOKEN_COUNT = /^(?:gen_)?ai\.[\w.]*(?:tokens|time_to_first_token)/i;
+
+/** Who the visitor is: SDK 11 puts `user.id`, `user.name` and the rest on every span. */
+const SPAN_USER = /^(?:sentry\.)?(?:end)?user\./i;
+/** The request body as a span attribute, dropped like `request.data`. */
+const SPAN_BODY = /^http\.request\.body\.(?:data|content|text)$/i;
+
+/** The fields of an object that can be read, without the ones named in `except`. */
+function ownFields(value: object, except: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  try {
+    for (const name of Object.keys(value)) {
+      if (except.includes(name)) continue;
+      try {
+        out[name] = (value as Record<string, unknown>)[name];
+      } catch {
+        // A getter that throws: leave the field out.
+      }
+    }
+  } catch {
+    // A Proxy that will not list its keys: nothing can be kept.
+  }
+  return out;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -188,6 +281,8 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     // redacting them destroys a debugging signal while implying an
     // address was scrubbed. `emailVerified: true` is not an email.
     if (typeof value === 'boolean') return value;
+
+    if (typeof value === 'number' && AI_TOKEN_COUNT.test(key)) return value;
 
     if (keys.secret.test(key)) return '[redacted]';
     if (keys.identifier.test(key)) return '[user:redacted]';
@@ -309,7 +404,11 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
       const frames = isRecord(ex.stacktrace) ? ex.stacktrace.frames : undefined;
       if (!Array.isArray(frames)) continue;
       for (const frame of frames) {
-        if (isRecord(frame) && frame.vars !== undefined) frame.vars = scrubValue(frame.vars, 'vars');
+        if (!isRecord(frame)) continue;
+        for (const field of ['filename', 'abs_path', 'module']) {
+          if (frame[field] !== undefined) frame[field] = scrubText(frame[field], field);
+        }
+        if (frame.vars !== undefined) frame.vars = scrubValue(frame.vars, 'vars');
       }
     }
     return exception;
@@ -337,6 +436,74 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
   }
 
   /**
+   * The attributes of a span. They have names of their own for who the
+   * visitor is and what they sent, on top of the ones `keys` knows.
+   */
+  function scrubAttributes(attributes: unknown): unknown {
+    if (!isRecord(attributes)) return scrubValue(attributes, 'data');
+    const known: Record<string, unknown> = {};
+    for (const name of Object.keys(attributes)) {
+      const value = attributes[name];
+      if (value === null || value === undefined || typeof value === 'boolean') known[name] = value;
+      else if (SPAN_USER.test(name)) known[name] = '[user:redacted]';
+      else if (dropRequestBody && SPAN_BODY.test(name)) known[name] = '[body-dropped]';
+      else known[name] = value;
+    }
+    // A key `keys` knows wins: `user.email` ends up `[email:redacted]`.
+    return scrubValue(known, 'data');
+  }
+
+  function scrubLinks(links: unknown): unknown {
+    if (!Array.isArray(links)) return scrubValue(links, 'links');
+    return links.map((link: unknown) =>
+      isRecord(link) && link.attributes !== undefined
+        ? { ...link, attributes: scrubAttributes(link.attributes) }
+        : scrubValue(link, 'links', 1),
+    );
+  }
+
+  /** What to do with each field of a span, and what to leave in it when that fails. */
+  const spanFields: Array<[field: string, scrub: (value: unknown) => unknown, blank: unknown]> = [
+    ['description', (v) => scrubText(v, 'description'), SCRUB_ERROR],
+    ['name', (v) => scrubText(v, 'name'), SCRUB_ERROR],
+    ['op', (v) => scrubText(v, 'op'), SCRUB_ERROR],
+    ['status', (v) => scrubText(v, 'status'), SCRUB_ERROR],
+    ['data', scrubAttributes, {}],
+    ['attributes', scrubAttributes, {}],
+    ['links', scrubLinks, []],
+  ];
+
+  function scrubSentrySpan<T extends ScrubbableSpan>(span: T): T {
+    if (!isRecord(span)) return span;
+    const clean: Record<string, unknown> = {};
+    for (const [field, scrub, blank] of spanFields) {
+      try {
+        const value = (span as Record<string, unknown>)[field];
+        if (value !== undefined && value !== null) clean[field] = scrub(value);
+      } catch {
+        clean[field] = blank;
+      }
+    }
+    try {
+      return Object.assign(span, clean);
+    } catch {
+      // A frozen span, or a field with only a getter: the caller sends
+      // what is returned, so return a copy with the clean fields instead.
+      return { ...ownFields(span, spanFields.map(([field]) => field)), ...clean } as unknown as T;
+    }
+  }
+
+  /** `contexts`, with the root span's attributes in `trace` scrubbed as attributes. */
+  function scrubContexts(contexts: unknown): unknown {
+    const trace = isRecord(contexts) ? contexts.trace : undefined;
+    if (!isRecord(contexts) || !isRecord(trace)) return scrubValue(contexts, 'contexts');
+    const scrubbed: Record<string, unknown> = { ...trace };
+    if (trace.data !== undefined) scrubbed.data = scrubAttributes(trace.data);
+    if (trace.links !== undefined) scrubbed.links = scrubLinks(trace.links);
+    return scrubValue({ ...contexts, trace: scrubbed }, 'contexts');
+  }
+
+  /**
    * Each part of the event is walked on its own. A part that throws —
    * a getter, a frozen object, a shape no SDK sends — is replaced with
    * `[scrub-error]` rather than shipped raw, and the rest still runs.
@@ -356,8 +523,16 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
       ['extra', (v) => scrubValue(v, 'extra')],
       // Anything attached via Sentry.setContext(). The SDK's own auto
       // contexts (os/runtime/trace) pass through untouched — no key
-      // matches and hex ids don't trip the sweep.
-      ['contexts', (v) => scrubValue(v, 'contexts')],
+      // matches and hex ids don't trip the sweep. `trace.data` is the
+      // exception: it holds the root span's attributes.
+      ['contexts', scrubContexts],
+      [
+        'spans',
+        (spans) =>
+          Array.isArray(spans)
+            ? spans.map((span: unknown) => (isRecord(span) ? scrubSentrySpan(span) : scrubValue(span, 'span')))
+            : scrubValue(spans, 'spans'),
+      ],
       // `user` is kept, but narrowed to the pseudonymous id you set on
       // purpose. Sentry auto-attaches ip_address/email when
       // sendDefaultPii is on; this is the backstop if that ever flips.
@@ -390,6 +565,7 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
   return {
     redactString,
     scrubSentryEvent,
+    scrubSentrySpan,
     scrubValue: (value: unknown, key = '') => scrubValue(value, key, 0),
   };
 }
@@ -400,3 +576,5 @@ const defaultScrubber = createScrubber();
 export const redactString = defaultScrubber.redactString;
 /** Scrub a Sentry event using the default configuration. */
 export const scrubSentryEvent = defaultScrubber.scrubSentryEvent;
+/** Scrub one span using the default configuration. */
+export const scrubSentrySpan = defaultScrubber.scrubSentrySpan;

@@ -7,6 +7,9 @@ import { createScrubber, defaultRules, keyValueRule, redactString } from '../ind
  * of the string from every start position. On 84c05ad `a.` took about
  * 0.8 s and the JWT shape about 0.4 s; linear, each takes a few ms.
  *
+ * Every rule needs its own worst case here: a new shape is a new way to
+ * be slow.
+ *
  * The budget is generous on purpose (CI runners are slower than a
  * laptop): it is there to catch quadratic growth, not to benchmark.
  */
@@ -34,6 +37,66 @@ const adversarial: Record<string, string> = {
   'long dotted domains': repeat('a@' + 'aa1.'.repeat(80) + ' '),
   'Bearer noise': repeat('Bearer -'),
   'provider key noise': repeat('-sk_aaaaaaa'),
+
+  // sentry-scrub#15: the shapes 1.2.0 added, each on its own worst case.
+  'encoded pairs': repeat('token%3D'),
+  'pairs encoded three times': repeat('token%25253D'),
+  'encoded quotes that never close': repeat('token%3A%22a'),
+  'encoded escapes': 'token%3D%22' + repeat('a%5C%22'),
+  'encoded percent signs': repeat('%25'),
+  'encoded brackets': repeat('token%3D%5B'),
+  'an encoded @': repeat('a%2540'),
+  'brackets after a key': repeat('token[]'),
+  'encoded brackets after a key': repeat('token%5B%5D'),
+  'lists that never close': repeat('{"token":["a",'),
+  'a list with more items than are followed': 'token=[' + repeat('"a",'),
+  'nested brackets that never close': 'token=' + repeat('[{'),
+  'closing brackets after a value': 'token=a' + repeat(']}'),
+  'strings escaped twice': repeat('token:\\\\\\"a'),
+  'backslashes in a string': 'token="' + repeat('\\'),
+  'equals signs after a key': 'token' + repeat('='),
+  'cookie pairs': 'cookie: ' + repeat('a=1; '),
+  'cookie headers': repeat('cookie: a="'),
+  'forwarded addresses': 'x-forwarded-for: ' + repeat('1.1.1.1, '),
+  'the word forwarded': repeat('forwarded: a'),
+  'authorization schemes': repeat('authorization: Abc '),
+  'secret key names': repeat('secret access '),
+  'schemes': repeat('a-a+://'),
+  'connection addresses without an @': repeat('a://b:c'),
+  'encoded connection addresses': repeat('a%3A%2F%2Fb%3A'),
+  'connection addresses full of @': repeat('a://b:c@@@@'),
+  'long key names': repeat('token.a.b'),
+  'counts under a longer name': repeat('tokens=1 '),
+  'a count that never ends': 'tokens=' + repeat('1'),
+  'names inside brackets': repeat('token[a'),
+  'encoded names inside brackets': repeat('token%5Ba'),
+  'empty keys on their own lines': repeat('token:\n'),
+  'a key and blank lines': 'token:' + repeat('\n'),
+  'a key on every next line': repeat('token:\n a '),
+  'a cookie header of quotes': 'cookie: ' + repeat('"]'),
+  'a cookie header of spaces': 'cookie: a' + repeat(' '),
+  'a cookie header with nothing in it': 'cookie: ' + repeat(' '),
+  'cookie header names': repeat('cookie: '),
+  'addresses in brackets': 'x-forwarded-for: ' + repeat('[2001:db8::1]:47, '),
+  'an address that never closes': repeat('client ip: [::'),
+  'a cookie header of quoted values': 'cookie: ' + repeat('="'),
+  'a cookie header of open braces': repeat('cookie: {'),
+  'a cookie header that runs on': 'cookie: a=1' + repeat(';\n a='),
+  'keys on every next line, never closed': repeat('token:\nx-'),
+  'dotted key names': repeat('token.a.b.c.d'),
+  'error names': repeat('tokenerr'),
+  'bearer after bearer': 'token: ' + repeat('bearer '),
+  'a connection path of @': repeat('a://b:c/@'),
+  'escaped line breaks in a value': 'token: a' + repeat('\\n'),
+  'escaped line breaks before a value': 'token: ' + repeat('\\n'),
+  'keys after escaped line breaks': repeat('token: a\\nb'),
+  'backslashes before a key': repeat('token:\\\\\\'),
+  'empty addresses': repeat('client ip: x-'),
+  'addresses with spaces between': 'client ip: ' + repeat('1.1.1.1 '),
+  'placeholders after a cookie': 'cookie: ' + repeat('a=[redacted]; '),
+  'strings with doubled backslashes': 'token="' + repeat('\\\\"'),
+  'doubled backslashes and spaces': 'token="' + repeat('\\\\"        '),
+  'strings escaped seven deep': repeat('token:\\\\\\\\\\\\\\"a'),
 };
 
 /** Best of three, so one slow tick on a shared runner does not fail the build. */
@@ -66,6 +129,17 @@ describe('#5 the sweep runs in linear time', () => {
       const ms = bestOf3(() => consumer.redactString(input));
       expect(ms, name).toBeLessThan(BUDGET_MS);
     }
+  });
+});
+
+describe('the sweep is quick to compile', () => {
+  // A key's lookahead repeated in each form of value made the first call
+  // take a second in Node. It takes about 10 ms; an app waits for it once.
+  it('answers its first call within budget', () => {
+    const start = Date.now();
+    createScrubber().redactString('first call');
+    createScrubber({ rules: [...defaultRules, keyValueRule({ name: 'first', keys: ['first'], placeholder: '[x]' })] }).redactString('a');
+    expect(Date.now() - start).toBeLessThan(BUDGET_MS);
   });
 });
 
