@@ -7,6 +7,9 @@ import { createScrubber, defaultRules, keyValueRule, redactString } from '../ind
  * of the string from every start position. On 84c05ad `a.` took about
  * 0.8 s and the JWT shape about 0.4 s; linear, each takes a few ms.
  *
+ * Every rule needs its own worst case here: a new shape is a new way to
+ * be slow.
+ *
  * The budget is generous on purpose (CI runners are slower than a
  * laptop): it is there to catch quadratic growth, not to benchmark.
  */
@@ -34,6 +37,33 @@ const adversarial: Record<string, string> = {
   'long dotted domains': repeat('a@' + 'aa1.'.repeat(80) + ' '),
   'Bearer noise': repeat('Bearer -'),
   'provider key noise': repeat('-sk_aaaaaaa'),
+
+  // sentry-scrub#15: the shapes 1.2.0 added, each on its own worst case.
+  'encoded pairs': repeat('token%3D'),
+  'pairs encoded three times': repeat('token%25253D'),
+  'encoded quotes that never close': repeat('token%3A%22a'),
+  'encoded escapes': 'token%3D%22' + repeat('a%5C%22'),
+  'encoded percent signs': repeat('%25'),
+  'encoded brackets': repeat('token%3D%5B'),
+  'an encoded @': repeat('a%2540'),
+  'brackets after a key': repeat('token[]'),
+  'encoded brackets after a key': repeat('token%5B%5D'),
+  'lists that never close': repeat('{"token":["a",'),
+  'a list with more items than are followed': 'token=[' + repeat('"a",'),
+  'nested brackets that never close': 'token=' + repeat('[{'),
+  'closing brackets after a value': 'token=a' + repeat(']}'),
+  'strings escaped twice': repeat('token:\\\\\\"a'),
+  'backslashes in a string': 'token="' + repeat('\\'),
+  'equals signs after a key': 'token' + repeat('='),
+  'cookie pairs': 'cookie: ' + repeat('a=1; '),
+  'cookie headers': repeat('cookie: a="'),
+  'forwarded addresses': 'x-forwarded-for: ' + repeat('1.1.1.1, '),
+  'the word forwarded': repeat('forwarded: a'),
+  'authorization schemes': repeat('authorization: Abc '),
+  'secret key names': repeat('secret access '),
+  'schemes': repeat('a-a+://'),
+  'connection addresses without an @': repeat('a://b:c'),
+  'encoded connection addresses': repeat('a%3A%2F%2Fb%3A'),
 };
 
 /** Best of three, so one slow tick on a shared runner does not fail the build. */

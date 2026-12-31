@@ -19,6 +19,7 @@ describe('public API', () => {
       'keyValueRule',
       'redactString',
       'scrubSentryEvent',
+      'scrubSentrySpan',
     ]);
   });
 
@@ -31,6 +32,7 @@ describe('public API', () => {
       'jwt',
       'bearerToken',
       'providerKey',
+      'connectionPassword',
     ]);
   });
 
