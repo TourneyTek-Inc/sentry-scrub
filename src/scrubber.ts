@@ -39,15 +39,23 @@ export const defaultKeys: KeyPatterns = {
     ].join('|'),
     'i',
   ),
-  identifier: /(?:\buid\b|user[_-]?id|account[_-]?id|customer[_-]?id|member[_-]?id)/i,
+  identifier: /(?:(?:\b|_)uid\b|user[_-]?id|account[_-]?id|customer[_-]?id|member[_-]?id)/i,
   code: /(?:invite(?!r[_-]?name)|access[_-]?code|referral[_-]?code)/i,
   email: /email/i,
 };
 
+/** `firebaseUid`. Case-sensitive, so that `fluid` is not one, and read as `firebase_uid` by the identifier pattern. */
+const CAMEL_UID = /([a-z0-9])Uid(?![a-z])/g;
+
+/** An email key that holds a count (`emailCount`, `emails_sent`), unless it names a code. */
+const EMAIL_COUNT = /^(?!.*(?:code|otp|pin)).*(?:count(?!ry)|total|sent|failed|queued|pending|remaining|limit|max|length|emails$)/i;
+
 export interface ScrubOptions {
   /**
-   * Key-name patterns. Provide any subset; unspecified keys fall back to
-   * {@link defaultKeys}.
+   * Key-name patterns for object keys. Each class you give (`secret`,
+   * `identifier`, `code`, `email`) replaces the default for that class; a
+   * class you leave out keeps it. To add a name and keep the defaults,
+   * build on the pattern in {@link defaultKeys}.
    */
   keys?: Partial<KeyPatterns>;
   /**
@@ -285,11 +293,13 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     if (typeof value === 'number' && AI_TOKEN_COUNT.test(key)) return value;
 
     if (keys.secret.test(key)) return '[redacted]';
-    if (keys.identifier.test(key)) return '[user:redacted]';
+    if (keys.identifier.test(key.replace(CAMEL_UID, '$1_uid'))) return '[user:redacted]';
     if (keys.code.test(key)) return '[code:redacted]';
-    // A number under an email key is a count (`emailCount: 5`), never an
-    // address. Codes stay redacted: an invite code can be all digits.
-    if (keys.email.test(key)) return typeof value === 'number' ? value : '[email:redacted]';
+    // A count of emails is not an address. Any other number might be a
+    // code: `emailCode: 482913` signs somebody in.
+    if (keys.email.test(key)) {
+      return typeof value === 'number' && EMAIL_COUNT.test(key) ? value : '[email:redacted]';
+    }
 
     if (typeof value === 'string') return redactString(value);
     if (typeof value === 'number') return value;
@@ -512,40 +522,39 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     if (!isRecord(event)) return event;
     const fields = event as Record<string, unknown>;
 
-    const parts: Array<[field: string, scrub: (value: unknown) => unknown]> = [
-      ['message', (v) => scrubText(v, 'message')],
-      ['transaction', (v) => scrubText(v, 'transaction')],
-      ['logentry', scrubLogentry],
-      ['tags', (v) => scrubValue(v, 'tags')],
-      ['request', scrubRequest],
-      ['exception', scrubException],
-      ['breadcrumbs', scrubBreadcrumbs],
-      ['extra', (v) => scrubValue(v, 'extra')],
+    // Every field of `ScrubbableEvent` needs an entry here, and the
+    // `Record` type makes a missing one a compile error. A field the
+    // interface does not list is sent to Sentry as it came, so add it
+    // there first.
+    const parts: Record<keyof ScrubbableEvent, (value: unknown) => unknown> = {
+      message: (v) => scrubText(v, 'message'),
+      transaction: (v) => scrubText(v, 'transaction'),
+      logentry: scrubLogentry,
+      tags: (v) => scrubValue(v, 'tags'),
+      request: scrubRequest,
+      exception: scrubException,
+      breadcrumbs: scrubBreadcrumbs,
+      extra: (v) => scrubValue(v, 'extra'),
       // Anything attached via Sentry.setContext(). The SDK's own auto
       // contexts (os/runtime/trace) pass through untouched — no key
       // matches and hex ids don't trip the sweep. `trace.data` is the
       // exception: it holds the root span's attributes.
-      ['contexts', scrubContexts],
-      [
-        'spans',
-        (spans) =>
-          Array.isArray(spans)
-            ? spans.map((span: unknown) => (isRecord(span) ? scrubSentrySpan(span) : scrubValue(span, 'span')))
-            : scrubValue(spans, 'spans'),
-      ],
+      contexts: scrubContexts,
+      spans: (spans) =>
+        Array.isArray(spans)
+          ? spans.map((span: unknown) => (isRecord(span) ? scrubSentrySpan(span) : scrubValue(span, 'span')))
+          : scrubValue(spans, 'spans'),
       // `user` is kept, but narrowed to the pseudonymous id you set on
-      // purpose. Sentry auto-attaches ip_address/email when
-      // sendDefaultPii is on; this is the backstop if that ever flips.
-      [
-        'user',
-        (user) => {
-          const id = isRecord(user) ? user.id : undefined;
-          return typeof id === 'string' || typeof id === 'number' ? { id } : {};
-        },
-      ],
-    ];
+      // purpose. The SDK attaches the visitor's address and email itself
+      // unless told not to (`dataCollection: { userInfo: false }` on SDK
+      // 11, `sendDefaultPii: false` before); this is the backstop.
+      user: (user) => {
+        const id = isRecord(user) ? user.id : undefined;
+        return typeof id === 'string' || typeof id === 'number' ? { id } : {};
+      },
+    };
 
-    for (const [field, scrub] of parts) {
+    for (const [field, scrub] of Object.entries(parts)) {
       try {
         const value = fields[field];
         if (value === undefined || value === null || value === '') continue;

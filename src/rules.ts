@@ -12,11 +12,19 @@ export interface SweepRule {
    */
   name: string;
   /**
-   * Regex source. Use `(?<{name}Key>…)` for the key portion of a
-   * key=value rule and it will be passed to `replace` — see
-   * {@link keyValueRule}, which builds this for you.
+   * Regex source, without slashes or flags. Every rule is compiled with
+   * `gi`, so `[A-Z]` also matches lower case.
    *
-   * Prefer non-capturing groups `(?:…)` for everything else.
+   * It becomes one part of a larger regex, so group with `(?:…)`; a
+   * numbered backreference such as `\1` would point at another rule's
+   * group, so name your group and use `\k<name>`.
+   *
+   * It runs over text an attacker controls, so give each repeat an upper
+   * limit (`{1,64}`), or a start that cannot match again inside the same
+   * run.
+   *
+   * In a key=value rule, wrap the key in `(?<{name}Key>…)` and it is
+   * passed to `replace`; {@link keyValueRule} does this for you.
    */
   pattern: string;
   /** Returns the replacement text. `key` is the `{name}Key` group, if any. */
@@ -132,7 +140,8 @@ const ADDRESS_KEYS = [
   String.raw`ip[_\s-]?address`,
 ].join('|');
 
-const IDENTIFIER_KEYS = ['uid', 'user_id', 'account_id', 'customer_id', 'member_id'];
+// `firebase_uid` is listed for `firebaseUid`: the prefix a rule allows ends in `_`.
+const IDENTIFIER_KEYS = ['uid', 'firebase_uid', 'user_id', 'account_id', 'customer_id', 'member_id'];
 const CODE_KEYS = ['invite_code', 'access_code', 'referral_code'];
 
 /** A list of key names as one alternation, each `_` matched loosely. */
@@ -500,6 +509,23 @@ function credentials(level: number): string {
  * your domain (a join code, a player id, an internal ticket format)
  * belongs in `rules` at construction time; see {@link keyValueRule}.
  */
+/** Keys whose provider marks them with a prefix. */
+const PROVIDER_KEYS = [
+  // Stripe's publishable, secret and restricted keys and webhook signing
+  // secrets. Several providers copy this convention.
+  String.raw`(?:sk|rk|pk|whsec)_[A-Za-z0-9_]{8,}`,
+  // OpenAI and Anthropic. The middle word keeps out a CSS class (`sk-loading-spinner`).
+  String.raw`sk-(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{16,}`,
+  // GitHub, both kinds of token.
+  String.raw`(?:gh[opsur]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})`,
+  // Slack.
+  String.raw`xox[abeoprs]-[A-Za-z0-9-]{10,}`,
+  // An AWS access key id: always 20 characters.
+  String.raw`AKIA[A-Z0-9]{16}`,
+].join('|');
+
+const ENCODED_START = new RegExp(`^${AFTER_ENCODED}`, 'i');
+
 export const defaultRules: SweepRule[] = [
   // Secret key=value, including a `Bearer `-prefixed value. The value
   // class is greedy — secrets are opaque bytes and may contain anything
@@ -579,12 +605,10 @@ export const defaultRules: SweepRule[] = [
     replace: (match) => `${match.slice(0, match.search(/bearer/i))}Bearer [token:redacted]`,
   },
 
-  // Stripe-style publishable/secret/restricted keys and webhook signing
-  // secrets. Several providers copy this prefix convention.
   {
     name: 'providerKey',
-    pattern: String.raw`(?:\b|${AFTER_ENCODED})(?:sk|rk|pk|whsec)_[A-Za-z0-9_]{8,}\b`,
-    replace: (match) => `${match.slice(0, match.search(/(?:sk|rk|pk|whsec)_/i))}[key:redacted]`,
+    pattern: String.raw`(?:\b|${AFTER_ENCODED})(?:${PROVIDER_KEYS})\b`,
+    replace: (match) => `${ENCODED_START.exec(match)?.[0] ?? ''}[key:redacted]`,
   },
 ];
 

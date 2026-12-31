@@ -88,7 +88,7 @@ A single pass consumes each match exactly once and never rescans, so rule order 
 
 **Never throws.** A scrubber that throws inside `beforeSend` drops the event and blinds your triage — the exact failure it exists to prevent. Errors and Dates are unwrapped explicitly (their fields are non-enumerable, so the naive object walk reduces a whole `Error` to `{}`), invalid Dates are guarded, and depth is capped.
 
-**Booleans are never redacted.** `/email/i` is a substring match, so `emailVerified: true` became `'[email:redacted]'` — destroying a debugging signal while implying an address had been scrubbed. A boolean carries no PII no matter what the key is called. For the same reason a number under an `email` key (`emailCount: 5`) is kept, and in free text an unquoted `true`, `false`, `null` or `undefined` after a secret key (`"refresh_token":null`) is left alone.
+**Booleans are never redacted.** `/email/i` is a substring match, so `emailVerified: true` became `'[email:redacted]'` — destroying a debugging signal while implying an address had been scrubbed. A boolean carries no PII no matter what the key is called. For the same reason a count of emails (`emailCount: 5`) is kept, though any other number under an `email` key could be a sign-in code and is not, and in free text an unquoted `true`, `false`, `null` or `undefined` after a secret key (`"refresh_token":null`) is left alone.
 
 **The sweep runs in linear time.** It runs over every string in an event, including ones an attacker controls (a User-Agent, a URL), before truncation. A rule that can rescan the rest of the input from every start position turns one long header into seconds of blocked event loop — 40,000 characters of `a.` took 0.8 s against the unbounded email rule in 1.0. So every rule is written to try each run of characters from one start: the email rule is bounded (64-character local part, 253-character domain), the JWT rule starts only at the beginning of a base64url run, and a secret key's prefix cannot cross a `-`. A quoted or bracketed value always matches once it has started, because its closing quote or bracket is optional: an unclosed one is redacted to the end of its line or list, never given up and scanned again. `src/__tests__/linear.test.ts` holds each rule to that on 40,000-character adversarial inputs.
 
@@ -106,16 +106,21 @@ Webhook routes verify signatures against the **raw** request body, so those bodi
 The defaults are deliberately generic. Anything specific to your domain — a join code, a player id, an internal ticket format — is yours to add:
 
 ```ts
-import { createScrubber, defaultRules, keyValueRule } from '@tourneytek/sentry-scrub';
+import { createScrubber, defaultKeys, defaultRules, keyValueRule } from '@tourneytek/sentry-scrub';
 
 const scrubber = createScrubber({
-  // Key patterns, matched against STRUCTURED object keys.
+  // Object keys (`{ player_id: '…' }`). A pattern you give replaces the
+  // default for that class, so build on the default to keep what it catches.
   keys: {
-    identifier: /(?:\buid\b|player[_-]?id|host[_-]?uid)/i,
+    identifier: new RegExp(`${defaultKeys.identifier.source}|player[_-]?id`, 'i'),
+    code: new RegExp(`${defaultKeys.code.source}|join[_-]?code|tournament[_-]?code`, 'i'),
   },
-  // Value patterns, swept through free text. Order is most-specific-first.
+  // The same names written inside text (`player_id=…`). Name each one in
+  // both places: `keys` never reads text, and a rule never sees which key a
+  // value sits under.
   rules: [
     ...defaultRules,
+    keyValueRule({ name: 'playerIds', keys: ['player_id'], placeholder: '[user:redacted]' }),
     keyValueRule({
       name: 'joinCodes',
       keys: ['join_code', 'tournament_code'],
@@ -140,7 +145,7 @@ Rules are combined with **named** capture groups, so adding one can't silently s
 | `someone@example.com` | `[email:redacted]` |
 | `eyJhbGci….eyJzdWIi….SflKxw…` (JWT) | `[token:redacted]` |
 | `Bearer abc123.def-456` | `Bearer [token:redacted]` |
-| `sk_live_…`, `pk_…`, `rk_…`, `whsec_…` | `[key:redacted]` |
+| `sk_live_…`, `pk_…`, `rk_…`, `whsec_…`, `sk-proj-…`, `ghp_…`, `xoxb-…`, `AKIA…` | `[key:redacted]` |
 | `someone%40example.com` | `[email:redacted]` |
 | `auth_token=abc123xyz`, `client_secret=…`, `refreshToken: …` | `auth_token=[redacted]` |
 | `{"password":"hunter 2"}`, `{ password: 'hunter2' }` | `{"password":"[redacted]"}`, `{ password: '[redacted]' }` |
@@ -149,11 +154,11 @@ Rules are combined with **named** capture groups, so adding one can't silently s
 | `cookie: sid=abc; theme=dark`, `stripe-signature: t=1,v1=…` | `cookie=[redacted]` |
 | `x-forwarded-for: 203.0.113.7, 10.0.0.1`, `client_ip=…` | `x-forwarded-for=[redacted]` |
 | `postgres://admin:hunter2@db:5432/app` | `postgres://[redacted]@db:5432/app` |
-| `uid=FIREBASEUID12345`, `firebase_uid=…` | `uid=[user:redacted]` |
+| `uid=FIREBASEUID12345`, `firebase_uid=…`, `firebaseUid=…` | `uid=[user:redacted]` |
 | `invite_code=AB12CD` | `invite_code=[code:redacted]` |
 | a Buffer, TypedArray or ArrayBuffer, or the `{"0":104,"1":105,…}` the SDK makes of one | `[binary:<n> bytes]` |
 
-Structured keys matching `token`, `secret`, `password` (not `passwordPolicy`), `authorization`, `api_key`, `signature`, `cookie` (not `cookieConsent`) or a visitor's address (`x-forwarded-for`, `x-real-ip`, `cf-connecting-ip`, `true-client-ip`, `forwarded`, `client.address`, `remote_addr`, `ip_address`) are redacted by key. Identifier keys (`uid`, `user_id`, `account_id`, `customer_id`, `member_id`) become `[user:redacted]`; `invite` (not `inviterName`), `access_code` and `referral_code` keys become `[code:redacted]`; `email` keys become `[email:redacted]`. Object keys are swept like any other string, so a map keyed by email address ships `[email:redacted]`, `[email:redacted]#2`, …. AI token counts (`gen_ai.usage.input_tokens`) are kept when they are numbers, and so is a count inside text (`max_tokens=4096`).
+Structured keys matching `token`, `secret`, `password` (not `passwordPolicy`), `authorization`, `api_key`, `signature`, `cookie` (not `cookieConsent`) or a visitor's address (`x-forwarded-for`, `x-real-ip`, `cf-connecting-ip`, `true-client-ip`, `forwarded`, `client.address`, `remote_addr`, `ip_address`) are redacted by key. Identifier keys (`uid` and `firebaseUid`, `user_id`, `account_id`, `customer_id`, `member_id`) become `[user:redacted]`; `invite` (not `inviterName`), `access_code` and `referral_code` keys become `[code:redacted]`; `email` keys become `[email:redacted]`. Object keys are swept like any other string, so a map keyed by email address ships `[email:redacted]`, `[email:redacted]#2`, …. AI token counts (`gen_ai.usage.input_tokens`) are kept when they are numbers, and so is a count inside text (`max_tokens=4096`).
 
 ## API
 
@@ -181,7 +186,7 @@ Anything the scrubber cannot walk — a getter that throws, a shape no SDK sends
 
 ## Caveats
 
-This is defense in depth, not a compliance guarantee. It catches the shapes it knows about — it cannot know that `{ note: 'call Bob on 555-0123' }` is personal data. Keep `sendDefaultPii` off, keep secrets out of error messages, and treat this as the backstop rather than the strategy.
+This is defense in depth, not a compliance guarantee. It catches the shapes it knows about — it cannot know that `{ note: 'call Bob on 555-0123' }` is personal data. Turn off what the SDK collects by itself (`dataCollection: { userInfo: false }` on SDK 11, `sendDefaultPii: false` on older versions), keep secrets out of error messages, and treat this as the backstop rather than the strategy.
 
 ## License
 
