@@ -28,11 +28,11 @@ describe('public API', () => {
       'secretKeyValue',
       'identifierKeyValue',
       'codeKeyValue',
+      'connectionPassword',
       'email',
       'jwt',
       'bearerToken',
       'providerKey',
-      'connectionPassword',
     ]);
   });
 

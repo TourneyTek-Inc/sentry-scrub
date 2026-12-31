@@ -62,6 +62,17 @@ const names: Record<string, { value?: string; keys: string[] }> = {
       'user.ip_address',
       'remote_addr',
       'remoteAddress',
+      'client.socket.address',
+      // A name with more after it is still the name.
+      'tokens',
+      'refreshTokens',
+      'tokenValue',
+      'token_hash',
+      'session-token.0',
+      'passwordHash',
+      'secrets',
+      'apiKeys',
+      'cookieHeader',
     ],
   },
   '[redacted] ': { value: 'for=S3cr3tValue99', keys: ['forwarded', 'Forwarded'] },
@@ -84,7 +95,8 @@ describe('#5 every name is redacted in both forms', () => {
       const out = redactString(`before ${text} after`);
       expect(out, text).not.toContain(SECRET);
       expect(out, text).toContain(placeholder);
-      expect(out, text).toMatch(/^before .* after$/);
+      // A bare `cookie:` header is redacted to the end of its line.
+      expect(out, text).toMatch(/cookie/i.test(key) && text === `${key}: ${value}` ? /^before / : /^before .* after$/);
     }
 
     const link = `/x?${key}=${encodeURIComponent(value)}&plan=pro`;
@@ -99,7 +111,11 @@ describe('#5 a header value is redacted to its end', () => {
     ['cookie: sid=abc123xyz; theme=dark; last=x&y', 'cookie=[redacted]'],
     ['cookie: a="x y"; sid=abc123xyz', 'cookie=[redacted]'],
     ['stripe-signature: t=1,v1=deadbeef,v0=cafe', 'stripe-signature=[redacted]'],
+    ['cookie: g_state={"i_l":0,"i_ll":"abc"}; sid=abc123xyz', 'cookie=[redacted]'],
+    ['cookie: a=1; flag; sid=abc 123 xyz; t=a:b,c:d', 'cookie=[redacted]'],
+    ['set-cookie: sid=abc123xyz; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/', 'set-cookie=[redacted]'],
     ['x-forwarded-for: 203.0.113.7, unknown, 2001:db8::1', 'x-forwarded-for=[redacted]'],
+    ['x-forwarded-for: [2001:db8::7334]:4711, 203.0.113.77:99', 'x-forwarded-for=[redacted]'],
     ['forwarded: for="[2001:db8::1]:47011";proto=https, for=203.0.113.7', 'forwarded=[redacted]'],
     ['Authorization: Basic dXNlcjpwYXNz', 'Authorization=[redacted]'],
     ['authorization: Digest username="bob", realm="x", response="6629fae4"', 'authorization=[redacted]'],
@@ -114,6 +130,42 @@ describe('#5 a header value is redacted to its end', () => {
     expect(redactString(`failed ${JSON.stringify(headers)}`)).toBe(
       'failed {"cookie":"[redacted]","authorization":"[redacted]","accept":"text/html"}',
     );
+  });
+
+  it('stops a cookie header at the quote around it', () => {
+    expect(redactString(`curl -H 'Cookie: a="x y"; sid=abc123xyz' https://example.com`)).toBe(
+      `curl -H 'Cookie=[redacted]' https://example.com`,
+    );
+    expect(redactString(`{"raw":"cookie: a=1; sid=abc123xyz","plan":"pro"}`)).toBe('{"raw":"cookie=[redacted]","plan":"pro"}');
+  });
+
+  it('keeps a count, which is a bare number under a longer name', () => {
+    for (const text of ['max_tokens=4096', 'token_count: 5', '{"input_tokens":1200,"passwords":3}', 'tokens%3D12']) {
+      expect(redactString(text)).toBe(text);
+    }
+    expect(redactString('token=123456 password1=123456')).toBe('token=[redacted] password1=[redacted]');
+  });
+
+  it('keeps words that only begin like a secret name, and the properties of one', () => {
+    for (const text of [
+      `"css-tokenizer": "^4.0.0"`,
+      'tokenize: fast',
+      'secretary: Jane Doe',
+      'color={on ? tokens.colors.gold : tokens.colors.muted}',
+      `if (token.kind === 'op') return`,
+    ]) {
+      expect(redactString(text)).toBe(text);
+    }
+  });
+
+  it('leaves an empty value and reads the key on the next line', () => {
+    expect(redactString('Token:\nPassword: abc123xyz')).toBe('Token:\nPassword=[redacted]');
+    expect(redactString('Cookie:\r\nX-Api-Key: abc123xyz')).toBe('Cookie:\r\nX-Api-Key=[redacted]');
+    expect(redactString('user_id:\n  password: abc123xyz')).toBe('user_id:\n  password=[redacted]');
+    expect(redactString('secret:\n  "password": "abc123xyz"')).toBe('secret:\n  "password": "[redacted]"');
+    expect(redactString('token=\npassword=abc123xyz')).toBe('token=\npassword=[redacted]');
+    // The value itself may be on the next line, base64 padding and all.
+    expect(redactString('password:\n  YWJjMTIz==\nnext')).toBe('password=[redacted]\nnext');
   });
 
   it('keeps the fields that follow in a query string or a log line', () => {

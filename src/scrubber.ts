@@ -35,7 +35,7 @@ export const defaultKeys: KeyPatterns = {
     [
       'token|secret|password(?![_-]?policy)|authorization|api[_-]?key|signature|cookie(?![_-]?consent)',
       '(?:forwarded|proxied)[_-]?for|^forwarded$|(?:real|connecting)[_-]?ip',
-      '(?:client|peer|remote)[._-]?(?:ip|addr)|ip[_-]?addr|^(?:sentry\\.)?user\\.ip$',
+      '(?:client|peer|remote)[._-]?(?:socket[._-]?)?(?:ip|addr)|ip[_-]?addr|^(?:sentry\\.)?user\\.ip$',
     ].join('|'),
     'i',
   ),
@@ -153,6 +153,9 @@ const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.cal
 /** What the SDK puts in place of everything past `normalizeMaxBreadth`, as one last entry. */
 const SDK_CUT_OFF = '[MaxProperties ~]';
 
+/** Fewer numbers than this under `0`, `1`, `2`… are a count per seat or table: too few bytes to hold an address. */
+const MIN_BYTES = 4;
+
 /** The size of a list of bytes, `1000+` when the SDK cut it off. */
 const countBytes = (count: number, last: unknown) => (last === SDK_CUT_OFF ? `${count - 1}+` : `${count}`);
 
@@ -179,15 +182,19 @@ function binaryLength(value: unknown): string | undefined {
 
   if (!hasOwn(value, '0')) return undefined;
   const names = Object.keys(value);
+  if (names.length < MIN_BYTES) return undefined;
   for (let i = 0; i < names.length; i++) {
     if (names[i] !== `${i}`) return undefined;
     const byte = shaped[i];
-    if (i > 0 && i === names.length - 1 && byte === SDK_CUT_OFF) break;
+    if (i === names.length - 1 && byte === SDK_CUT_OFF) break;
     // Down to -128: an Int8Array holds the same bytes, signed.
     if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < -128 || byte > 255) return undefined;
   }
   return countBytes(names.length, shaped[names.length - 1]);
 }
+
+/** What an AI call used (`gen_ai.usage.input_tokens`): a number, and a token of another kind. */
+const AI_TOKEN_COUNT = /^(?:gen_)?ai\.[\w.]*token/i;
 
 /** Who the visitor is: SDK 11 puts `user.id`, `user.name` and the rest on every span. */
 const SPAN_USER = /^(?:sentry\.)?(?:end)?user\./i;
@@ -274,6 +281,8 @@ export function createScrubber(options: ScrubOptions = {}): Scrubber {
     // redacting them destroys a debugging signal while implying an
     // address was scrubbed. `emailVerified: true` is not an email.
     if (typeof value === 'boolean') return value;
+
+    if (typeof value === 'number' && AI_TOKEN_COUNT.test(key)) return value;
 
     if (keys.secret.test(key)) return '[redacted]';
     if (keys.identifier.test(key)) return '[user:redacted]';

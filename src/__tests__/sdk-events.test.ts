@@ -164,7 +164,7 @@ describe('#8 bytes the SDK has already turned into numbered objects', () => {
 
   it('leaves other numbered objects alone', () => {
     const { scrubValue } = createScrubber();
-    for (const value of [{ 0: 'a', 1: 'b' }, { 1: 5, 2: 6 }, { 0: 300, 1: 5 }, { 0: 1.5 }, { 0: 1, x: 2 }, {}]) {
+    for (const value of [{ 0: 'a', 1: 'b' }, { 1: 5, 2: 6 }, { 0: 300, 1: 5 }, { 0: 1.5, 1: 1, 2: 1, 3: 1 }, { 0: 1, x: 2 }, {}, { 0: 5, 1: 3, 2: 8 }]) {
       expect(scrubValue(value)).toEqual(value);
     }
   });
@@ -353,6 +353,16 @@ describe('#2 scrubSentrySpan', () => {
       },
     });
     expect(scrubSentrySpan(hostile)).toEqual({ description: '[scrub-error]' });
+  });
+
+  it('keeps AI token counts, which only look like tokens by name', () => {
+    const counts = { 'gen_ai.usage.input_tokens': 1200, 'gen_ai.usage.output_tokens.reasoning': 7, 'gen_ai.request.max_tokens': 4096 };
+    expect(scrubSentrySpan({ data: { ...counts } }).data).toEqual(counts);
+    expect(scrubSentryEvent({ contexts: { trace: { data: { ...counts } } } }).contexts.trace.data).toEqual(counts);
+    expect(scrubSentrySpan({ data: { refresh_token: 123456, tokens: [123456] } }).data).toEqual({
+      refresh_token: '[redacted]',
+      tokens: '[redacted]',
+    });
   });
 
   it('keeps the request body when the scrubber is told to', () => {

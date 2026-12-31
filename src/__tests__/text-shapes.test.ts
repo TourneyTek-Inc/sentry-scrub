@@ -27,8 +27,10 @@ describe('#3 a secret inside an encoded link or encoded JSON', () => {
     ['user[password]=hunter2', 'user[password]=[redacted]'],
     ['user%5Bpassword%5D=hunter2&x=1', 'user%5Bpassword%5D=[redacted]&x=1'],
     ['user[password][]=hunter2&x=1', 'user[password][]=[redacted]&x=1'],
+    ['token[value]=hunter2&x=1', 'token[value]=[redacted]&x=1'],
     ["headers['authorization'] = 'Bearer abc.def'", "headers['authorization'] = '[redacted]'"],
     ['to someone%2540example.com now', 'to [email:redacted] now'],
+    ['x=%25253Fuser%2525255Btoken%2525255D%25253Dabc123xyz', 'x=%25253Fuser%2525255Btoken%2525255D%25253D[redacted]'],
   ])('redacts %j', (input, expected) => {
     expect(redactString(input)).toBe(expected);
   });
@@ -126,6 +128,8 @@ describe('a quoted value is redacted whole, however long and however it is quote
       const out = redactString(text);
       expect(out).not.toMatch(/hun|ter/);
       expect(out).toContain('pro');
+      // As `util.inspect` prints it: single quotes, every backslash doubled.
+      expect(redactString(`'${text.replace(/\\/g, '\\\\')}'`)).not.toMatch(/hun|ter/);
       text = JSON.stringify(text);
     }
   });
@@ -138,6 +142,18 @@ describe('a quoted value is redacted whole, however long and however it is quote
   });
 });
 
+describe('a quote inside a bare value does not end it', () => {
+  it.each([
+    ["token=b'abc123xyz'", "token=[redacted]'"],
+    ["next=/x?token=Oe1'Pi9'Ua3&plan=pro", 'next=/x?token=[redacted]&plan=pro'],
+    ["next=%3Ftoken%3DOe1'Pi9'Ua3%26plan%3Dpro", 'next=%3Ftoken%3D[redacted]%26plan%3Dpro'],
+    ["fetch('/x?token=abc123xyz').then(run)", "fetch('/x?token=[redacted]').then(run)"],
+    [`{"url":"/x?token=abc123xyz","plan":"pro"}`, `{"url":"/x?token=[redacted]","plan":"pro"}`],
+  ])('%j', (input, expected) => {
+    expect(redactString(input)).toBe(expected);
+  });
+});
+
 describe('#7 a password inside a connection address', () => {
   it.each([
     ['postgres://admin:hunter2@localhost:5432/db', 'postgres://[redacted]@localhost:5432/db'],
@@ -146,6 +162,7 @@ describe('#7 a password inside a connection address', () => {
     ['connect "amqp://u:hunter2@mq" failed', 'connect "amqp://[redacted]@mq" failed'],
     ['postgres://admin:hun@ter2@localhost/db', 'postgres://[redacted]@localhost/db'],
     ['redis://:hun/ter2@localhost:6379', 'redis://[redacted]@localhost:6379'],
+    ['postgres://admin:h@n/ter2@localhost/db', 'postgres://[redacted]@localhost/db'],
     ['smtp://me@example.com:hunter2@localhost:25', 'smtp://[redacted]@localhost:25'],
     ['postgres://admin:123456@localhost/db', 'postgres://[redacted]@localhost/db'],
     ['postgres:\\/\\/admin:hunter2@localhost\\/db', 'postgres:\\/\\/[redacted]@localhost\\/db'],
@@ -157,6 +174,14 @@ describe('#7 a password inside a connection address', () => {
     const url = 'postgres://admin:hun%40ter2@localhost:5432/db';
     const out = redactString(`url=${encode(url, times)}&x=1`);
     expect(out).toBe(`url=${encode('postgres://', times)}[redacted]${encode('@localhost:5432/db', times)}&x=1`);
+  });
+
+  it('redacts an encoded one whose user is an email', () => {
+    for (const scheme of ['smtp://', 'mongodb+srv://']) {
+      expect(redactString(`url=${encode(`${scheme}jo@example.com:hunter2@localhost:25`)}&x=1`)).toBe(
+        `url=${encode(scheme)}[redacted]${encode('@localhost:25')}&x=1`,
+      );
+    }
   });
 
   it('leaves an address with a port and no password alone', () => {

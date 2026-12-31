@@ -70,8 +70,15 @@ const AFTER_ENCODED = String.raw`${PCT}[2-7][0-9A-F]`;
 /** Whitespace, plain or encoded. */
 const SPACE = String.raw`(?:\s|\+|${PCT}(?:20|0[9AD]))*`;
 
-/** What closes a key before its separator: its quote, and the brackets of `user[password]` or `user[password][]`. */
-const KEY_CLOSE = String.raw`(?:\[\d{0,3}\]|[\\"'\]]|${PCT}(?:2[27]|5[CD]|5B\d{0,3}${PCT}5D)){0,10}`;
+/**
+ * What closes a key before its separator: its quote, and the brackets of
+ * `user[password]`, `user[password][]` or `token[value]`. A form encodes
+ * those brackets once more than it does its own `=`.
+ */
+const KEY_CLOSE = (() => {
+  const p = pct(MAX_ENCODED + 1);
+  return String.raw`(?:\[["']?[\w-]{0,32}["']?\]|[\\"'\]]|${p}(?:2[27]|5[CD]|5B[\w-]{0,32}${p}5D)){0,10}`;
+})();
 
 /**
  * `:`, `=`, `===`, `:=` or the `=>` of a printed Map. The lookahead makes
@@ -81,6 +88,16 @@ const KEY_CLOSE = String.raw`(?:\[\d{0,3}\]|[\\"'\]]|${PCT}(?:2[27]|5[CD]|5B\d{0
 const PLAIN_SEPARATOR = String.raw`[:=][=>]*(?![=>])`;
 /** Any separator, plain or encoded (`%3D`, `%3A`, `%3D%3E`). */
 const SEPARATOR = String.raw`(?:${PLAIN_SEPARATOR}|${PCT}3(?:A|D(?:${PCT}3E)?))`;
+
+/** `Password: x` or `password=x`, quoted or not. The `=` of base64 padding is not one. */
+const NEXT_KEY = String.raw`["']?[\w.-]{1,64}["']?[^\S\r\n]{0,8}(?::(?=\s|$)|=(?=[^\s=]))`;
+/**
+ * Between a separator and its value. The value may be on the next line,
+ * unless that line has a key of its own: the empty `Token:` of a form or
+ * a header dump must not take `Password` for its value and leave the
+ * password behind.
+ */
+const GAP = String.raw`(?:[^\S\r\n]|\+|${PCT}(?:20|09))*(?:(?:[\r\n]|${PCT}0[AD])${SPACE}(?!${NEXT_KEY}))?`;
 
 /** The quote that opens a value: plain, escaped inside a string, or encoded. */
 const OPEN_QUOTE = String.raw`(?:\\{0,7}["']|(?:${PCT}5C)?${PCT}2[27])`;
@@ -163,7 +180,7 @@ export function keyValueRule(config: {
     name,
     pattern:
       String.raw`(?:\b|${AFTER_ENCODED})(?<${name}Key>${SNAKE_PREFIX}(?:${keyAlternation}))` +
-      `${KEY_CLOSE}${SPACE}${SEPARATOR}${SPACE}(?:${value})`,
+      `${KEY_CLOSE}${SPACE}${SEPARATOR}${GAP}(?:${value})`,
     replace: keyValueReplacer(placeholder),
   };
 }
@@ -174,38 +191,54 @@ export function keyValueRule(config: {
 
 /**
  * Secret key names as they appear inside text. Any word may come before
- * them: `clientSecret`, `refresh_token`. Object keys are matched
- * separately, by `defaultKeys` in scrubber.ts: add a new name there and
- * to key-names.test.ts too, or it is redacted in one form and sent in the
+ * them, `clientSecret`, `refresh_token`, and more of the name after them,
+ * `passwordHash`, `tokens`. Object keys are matched separately, by
+ * `defaultKeys` in scrubber.ts: add a new name there and to
+ * key-names.test.ts too, or it is redacted in one form and sent in the
  * other.
  */
 const SECRET_KEYS = [
   'token',
   String.raw`api[_\s-]?key`,
-  String.raw`password(?:\d|[_-]?confirm(?:ation)?)?`,
+  String.raw`password(?![_-]?policy)(?:\d|[_-]?confirm(?:ation)?)?`,
   String.raw`secret(?:[_\s-]?(?:access[_\s-]?)?key)?`,
 ].join('|');
 
+/** `cookie` and `set-cookie`, whose value is a list of `name=value` pairs. */
+const COOKIE_KEYS = String.raw`cookies?(?![_-]?consent)`;
+
 /**
  * Secret names whose value is a header: a scheme and its credentials
- * (`Basic dXNl…`), or a list (`a=1; b=2`, `203.0.113.7, 10.0.0.1`). The
+ * (`Basic dXNl…`), or a list (`t=1,v1=…`, `203.0.113.7, 10.0.0.1`). The
  * second half are the names a visitor's address travels under.
  */
 const HEADER_KEYS = [
   'authorization',
-  'cookies?',
   'signature',
   String.raw`(?:forwarded|proxied)[_\s-]?for`,
   // RFC 7239's `Forwarded: for=…`. The word alone is ordinary English.
   String.raw`forwarded(?=[^\r\n]{1,24}?(?:for|by|host|proto)(?:=|${PCT}3D))`,
   String.raw`(?:real|connecting)[_\s-]?ip`,
-  String.raw`(?:client|peer|remote)[._\s-]?(?:ip|addr(?:ess)?)`,
+  String.raw`(?:client|peer|remote)[._\s-]?(?:socket[._-]?)?(?:ip|addr(?:ess)?)`,
   String.raw`ip[_\s-]?address`,
 ].join('|');
 
+/**
+ * More of a name after the part that makes it secret: the `s` of
+ * `tokens`, `passwordHash`, the `.0` of a cookie sent in pieces. A bare
+ * number under such a name is a count (`max_tokens=4096`), as it is not
+ * under the name itself (`token=123456`). `tokenizer`, `secretary` and
+ * `token.kind` are other words, and stay readable in a source line.
+ */
+const KEY_SUFFIX =
+  String.raw`(?:(?!i[sz]|ar[iy]\b)(?:[\w-]{1,40}(?:\.\d{1,3})?|\.\d{1,3})` +
+  String.raw`(?!${KEY_CLOSE}${SPACE}${SEPARATOR}${SPACE}-?\d{1,15}(?:\.\d{1,15})?(?:[\s,;&"'\\)\]}%]|$)))?`;
+
 /** Where an unquoted value ends, `level` rounds of encoding deep. */
 function valueEnd(level: number): { end: string; closing: string } {
-  const end = String.raw`[\s,;&"']`;
+  // A quote ends a value unless more of the value follows it, as in
+  // Python's `token=b'…'` or the apostrophe `encodeURIComponent` leaves.
+  const end = String.raw`(?:[\s,;&]|["'](?![\w%-]))`;
   const closing = String.raw`[\]}]`;
   if (level === 0) return { end, closing };
   return {
@@ -227,8 +260,8 @@ function unquoted(level: number, delimiters = String.raw`\s,;&"'`): string {
   const { end, closing } = valueEnd(level);
   const trailing = `${closing}(?:${closing}){0,8}(?:${end}|$)`;
   return level === 0
-    ? String.raw`(?:[^${delimiters}\]}]|(?!${trailing})[\]}])+`
-    : String.raw`(?:[^${delimiters}\]}%]|(?!${end}|${trailing})[\]}%])+`;
+    ? String.raw`(?:[^${delimiters}\]}]|(?!${end}|${trailing})[\]}"'])+`
+    : String.raw`(?:[^${delimiters}\]}%]|(?!${end}|${trailing})[\]}"'%])+`;
 }
 
 /**
@@ -243,11 +276,18 @@ function notALiteral(level: number): string {
   return String.raw`(?!(?:true|false|null|undefined)(?:${end}|${closing}|\)|$)|redacted\])`;
 }
 
-/** The inside of a string in quotes `q`, with its backslash escapes, up to the closing quote or the end of the line. */
-const stringBody = (q: string) => String.raw`[^${q}\\\r\n]*(?:\\[\s\S][^${q}\\\r\n]*)*${q}?`;
-/** A string whose quotes are themselves escaped `n` deep, as in JSON inside a JSON string. */
+/**
+ * The inside of a string in quotes `q`, with its backslash escapes, up to
+ * the closing quote or the end of the line. `\\"` closes the string only
+ * where a string can end: `util.inspect` prints the `\"` inside one as `\\"`.
+ */
+const stringBody = (q: string) =>
+  String.raw`[^${q}\\\r\n]*(?:(?:\\\\${q}(?!\s{0,8}(?:[,;:&}\])"']|$))|\\[\s\S])[^${q}\\\r\n]*)*${q}?`;
+/** A string whose quotes each carry `n` backslashes, up to the next quote with just as many. */
 const escapedString = (n: number, some: '+' | '*') =>
-  String.raw`\\{${n}}"(?:\\{${2 * n + 1}}"|(?!\\{${n}}")[^"\r\n])${some}(?:\\{${n}}")?`;
+  String.raw`\\{${n}}"(?:\\{${n + 1},15}"|(?!\\{${n}}")[^"\r\n])${some}(?:\\{${n}}")?`;
+/** JSON inside one, two or three JSON strings, or (2) printed by `util.inspect`, which doubles each backslash. */
+const ESCAPE_DEPTHS = [7, 3, 2, 1];
 /** A string in encoded quotes. Raw `&` and `'` may be inside one: `encodeURI` leaves them. */
 const encodedString = (level: number, quote: '22' | '27') => {
   const p = pctAt(level);
@@ -259,8 +299,7 @@ const ENCODED_STRINGS = [1, 2, 3].flatMap((level) => [encodedString(level, '22')
 const QUOTED = [
   `"(?=[^"\\r\\n])${stringBody('"')}`,
   `'(?=[^'\\r\\n])${stringBody("'")}`,
-  escapedString(3, '+'),
-  escapedString(1, '+'),
+  ...ESCAPE_DEPTHS.map((n) => escapedString(n, '+')),
   ...ENCODED_STRINGS,
 ].join('|');
 
@@ -281,56 +320,75 @@ const BRACKETED = (() => {
 const ENCODED_BRACKETED = String.raw`${PCT}[57]B(?:${ENCODED_STRINGS.join('|')}|[^\s"&])*`;
 
 /** A value in quotes or brackets of its own. These come first, whatever the separator was written as. */
-const ENCLOSED = String.raw`${SEPARATOR}${SPACE}(?:\[redacted\]|${QUOTED}|${BRACKETED}(?:${unquoted(0)})?|${ENCODED_BRACKETED})`;
+const ENCLOSED = String.raw`${SEPARATOR}${GAP}(?:\[redacted\]|${QUOTED}|${BRACKETED}(?:${unquoted(0)})?|${ENCODED_BRACKETED})`;
 
 const LEVELS = Array.from({ length: MAX_ENCODED }, (_, i) => i + 1);
 
 /** The separator and value of a secret: enclosed, or an unquoted run with an optional `Bearer `. */
 const SECRET_PAIR = [
   ENCLOSED,
-  String.raw`${PLAIN_SEPARATOR}${SPACE}${OPEN_QUOTE}?${notALiteral(0)}(?:Bearer\s+)?${unquoted(0)}`,
+  String.raw`${PLAIN_SEPARATOR}${GAP}${OPEN_QUOTE}?${notALiteral(0)}(?:Bearer\s+)?${unquoted(0)}`,
   ...LEVELS.map(
     (level) =>
-      String.raw`${pctAt(level)}3[AD]${SPACE}${notALiteral(level)}(?:Bearer(?:\s|\+|${PCT}20)+)?${unquoted(level)}`,
+      String.raw`${pctAt(level)}3[AD]${GAP}${notALiteral(level)}(?:Bearer(?:\s|\+|${PCT}20)+)?${unquoted(level)}`,
   ),
 ].join('|');
 
+/** An address with its port, as a proxy writes it: `203.0.113.7`, `2001:db8::1`, `[2001:db8::1]:4711`. */
+const ADDRESS =
+  String.raw`(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9A-F]{0,4}:[0-9A-F]{0,4}:[0-9A-F:.]{0,40}(?:%[\w.-]{1,16})?\]?)(?::\d{1,5})?`;
+
+/** A header's value inside a link: up to the next parameter, whatever is in it. */
+const ENCODED_HEADERS = LEVELS.map(
+  (level) =>
+    String.raw`${pctAt(level)}3[AD]${GAP}${notALiteral(level)}(?:[^\s&"%]|%(?!(?:25){0,${level - 1}}(?:0[AD]|2[26])))+`,
+);
+
 /** The separator and value of a header: its scheme, its first item, and the `; name=value` or `, address` items after it. */
-const HEADER_PAIR = (() => {
+const headerPair = (more: string[] = []) => {
   // `Basic x`, or any one word before something that looks like a credential.
   const scheme = String.raw`(?:(?:Bearer|Basic|Digest|Token|Negotiate)|[A-Z][\w-]{0,31}(?=\s+[^\s,;"']{0,128}[\d=_+/]))\s+`;
   const named = String.raw`[\w.!$%*+^|~-]{1,128}=`;
-  const address = String.raw`(?:(?=[0-9A-F\[]{0,5}[.:])[0-9A-F.:\[\]]{2,64}|unknown)`;
   const items = (run: string) =>
     String.raw`(?:${scheme})?(?:${named}"[^"\r\n]*"?|${run})` +
-    String.raw`(?:\s*[,;]\s*(?:${named}(?:"[^"\r\n]*"?|${run})?|${address}))*`;
+    String.raw`(?:\s*[,;]\s*(?:${named}(?:"[^"\r\n]*"?|${run})?|${ADDRESS}|unknown))*`;
   return [
+    // Before ENCLOSED, which would read `[2001:db8::1]` as a whole list.
+    String.raw`${PLAIN_SEPARATOR}${GAP}(?=\[[0-9A-F]{0,4}:)${items(ADDRESS)}`,
     ENCLOSED,
+    ...more,
     // After `=` an `&` starts the next parameter; in a header it is part of the value.
-    String.raw`=+(?![=>])${SPACE}${OPEN_QUOTE}?${notALiteral(0)}${items(unquoted(0))}`,
-    String.raw`(?=:|=+>)${PLAIN_SEPARATOR}${SPACE}${OPEN_QUOTE}?${notALiteral(0)}${items(unquoted(0, String.raw`\s,;"'`))}`,
-    ...LEVELS.map(
-      (level) =>
-        String.raw`${pctAt(level)}3[AD]${SPACE}${notALiteral(level)}(?:[^\s&"%]|%(?!(?:25){0,${level - 1}}(?:0[AD]|2[26])))+`,
-    ),
+    String.raw`=+(?![=>])${GAP}${OPEN_QUOTE}?${notALiteral(0)}${items(unquoted(0))}`,
+    String.raw`(?=:|=+>)${PLAIN_SEPARATOR}${GAP}${OPEN_QUOTE}?${notALiteral(0)}${items(unquoted(0, String.raw`\s,;"'`))}`,
+    ...ENCODED_HEADERS,
   ].join('|');
-})();
+};
+const HEADER_PAIR = headerPair();
+
+/**
+ * A raw `cookie: …` header is redacted to the end of its line. Its values
+ * hold anything, spaces, commas and JSON included, so the only end looked
+ * for is the quote around the whole header (`-H 'Cookie: a=1'`).
+ */
+const COOKIE_PAIR = headerPair([
+  String.raw`(?=:|=+>)${PLAIN_SEPARATOR}${GAP}(?=\S)${OPEN_QUOTE}?${notALiteral(0)}(?=\S)(?:[^\s"']|["'](?![\]})]{0,8}(?:[\s,]|$))|[^\S\r\n]+(?=\S))+`,
+]);
 
 /**
  * A password in a connection address, `scheme://user:password@host`, at
- * one level of encoding. The user goes with it: it can be an email or a
- * key. A run of digits up to the path is a port, not a password.
+ * one level of encoding, up to the last `@`: an unescaped password may hold
+ * one. The user goes with it: it can be an email or a key. A run of digits up to the path is a port, not a password.
  */
 function credentials(level: number): string {
   if (level === 0) {
     return (
       String.raw`\b[A-Z0-9][A-Z0-9+.-]{0,30}:(?:\\{0,3}\/){2}[^\s:/?#"'<>\[\]\\]{0,128}:(?!\d{1,5}(?:[/?#\s]|$))` +
-      String.raw`(?:[^\s"'<>/?#]{1,${MAX_PASSWORD}}@|[^\s"'<>@]{1,${MAX_PASSWORD}}@)`
+      String.raw`[^\s"'<>]{1,${MAX_PASSWORD}}@`
     );
   }
   const p = pctAt(level);
   return (
-    String.raw`\b[A-Z0-9][A-Z0-9+.-]{0,30}${p}3A${p}2F${p}2F(?:(?!${p}(?:2[23F]|3[AF]))[^\s&"'<>]){0,256}${p}3A` +
+    String.raw`\b[A-Z0-9](?:[A-Z0-9+.-]|${p}2B){0,30}${p}3A${p}2F${p}2F(?:(?!${p}(?:2[23F]|3[AF]))[^\s&"'<>]){0,256}${p}3A` +
     String.raw`(?!\d{1,5}(?:${p}(?:2[23F]|3F)|[\s&"']|$))(?:(?!${p}(?:2[23F]|3F))[^\s&"'<>]){1,${MAX_PASSWORD}}${p}40`
   );
 }
@@ -350,8 +408,9 @@ export const defaultRules: SweepRule[] = [
   {
     name: 'secretKeyValue',
     pattern:
-      String.raw`\b(?:(?<secretKeyValueKey>[A-Za-z0-9_]*(?:${SECRET_KEYS}))${KEY_CLOSE}${SPACE}(?:${SECRET_PAIR})` +
-      `|[A-Za-z0-9_]*(?:${HEADER_KEYS})${KEY_CLOSE}${SPACE}(?:${HEADER_PAIR}))`,
+      String.raw`\b(?:(?<secretKeyValueKey>[A-Za-z0-9_]*(?:${SECRET_KEYS}))${KEY_SUFFIX}${KEY_CLOSE}${SPACE}(?:${SECRET_PAIR})` +
+      `|[A-Za-z0-9_]*(?:${COOKIE_KEYS})${KEY_SUFFIX}${KEY_CLOSE}${SPACE}(?:${COOKIE_PAIR})` +
+      `|[A-Za-z0-9_]*(?:${HEADER_KEYS})${KEY_SUFFIX}${KEY_CLOSE}${SPACE}(?:${HEADER_PAIR}))`,
     replace: keyValueReplacer('[redacted]'),
   },
 
@@ -373,6 +432,19 @@ export const defaultRules: SweepRule[] = [
     placeholder: '[code:redacted]',
     minValueLength: 4,
   }),
+
+  // The password in `postgres://user:password@host`. It starts at the
+  // scheme and comes before the email rule, which reads `password@host.com`
+  // as an address and misses `password@localhost`.
+  {
+    name: 'connectionPassword',
+    pattern: `(?:${credentials(0)}|${credentials(1)}|${credentials(2)})`,
+    replace: (match) => {
+      const scheme = /^[\s\S]*?(?:\/\\*\/|(?:%(?:25)*2F){2})/i.exec(match)?.[0] ?? '';
+      const at = /(?:@|%(?:25)*40)$/i.exec(match)?.[0] ?? '';
+      return `${scheme}[redacted]${at}`;
+    },
+  },
 
   // `%40` is `@` percent-encoded, as it arrives in a URL or query string,
   // and `%2540` the same inside an encoded link. Every part is bounded
@@ -408,19 +480,6 @@ export const defaultRules: SweepRule[] = [
     name: 'providerKey',
     pattern: String.raw`(?:\b|${AFTER_ENCODED})(?:sk|rk|pk|whsec)_[A-Za-z0-9_]{8,}\b`,
     replace: (match) => `${match.slice(0, match.search(/(?:sk|rk|pk|whsec)_/i))}[key:redacted]`,
-  },
-
-  // The password in `postgres://user:password@host`. It starts at the
-  // scheme, so it wins over the email rule, which reads `password@host.com`
-  // as an address and misses `password@localhost`.
-  {
-    name: 'connectionPassword',
-    pattern: `(?:${credentials(0)}|${credentials(1)}|${credentials(2)})`,
-    replace: (match) =>
-      match.replace(
-        /^([^:%]*(?::|%(?:25)*3A)(?:\\*\/|%(?:25)*2F){2})[\s\S]*?(@|%(?:25)*40)$/i,
-        '$1[redacted]$2',
-      ),
   },
 ];
 
