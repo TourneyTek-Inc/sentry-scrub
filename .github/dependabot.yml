@@ -9,6 +9,9 @@ updates:
     groups:
       dev-dependencies:
         dependency-type: development
+        # A major version comes on its own, so one that breaks does not
+        # hold up the rest.
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:

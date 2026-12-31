@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
 const release = read('.github/workflows/release.yml');
 const ci = read('.github/workflows/ci.yml');
+const securityScan = read('.github/workflows/security-scan.yml');
 
 describe('#7 #14 the release job', () => {
   it('runs GitHub-hosted, where npm trusted publishing works', () => {
@@ -28,6 +29,16 @@ describe('#7 #14 the release job', () => {
 
   it('never sets registry-url, which makes npm skip the OIDC exchange', () => {
     expect(release).not.toMatch(/^\s*registry-url:/m);
+  });
+});
+
+describe('#15 finding 1: checks', () => {
+  it.each([
+    ['ci.yml', ci],
+    ['security-scan.yml', securityScan],
+  ])('%s runs only on GitHub-hosted machines', (_name, workflow) => {
+    const runsOn = workflow.match(/^\s*runs-on:.*$/gm);
+    expect(runsOn?.map((line) => line.trim())).toEqual(['runs-on: ubuntu-latest']);
   });
 });
 
