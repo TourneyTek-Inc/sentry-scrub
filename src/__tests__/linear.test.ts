@@ -134,17 +134,15 @@ describe('#5 the sweep runs in linear time', () => {
     expect(ms).toBeLessThan(BUDGET_MS);
   });
 
-  it('stays linear with consumer key=value rules added', () => {
-    for (const [name, input] of Object.entries(adversarial)) {
-      const ms = bestOf3(() => consumer.redactString(input));
-      expect(ms, name).toBeLessThan(BUDGET_MS);
-    }
+  it.each(Object.entries(adversarial))('and with consumer key=value rules added: %s', (_name, input) => {
+    const ms = bestOf3(() => consumer.redactString(input));
+    expect(ms).toBeLessThan(BUDGET_MS);
   });
 });
 
 describe('the sweep is quick to compile', () => {
   // A key's lookahead repeated in each form of value made the first call
-  // take a second in Node. It takes about 10 ms; an app waits for it once.
+  // take a second in Node. It takes about 20 ms; an app waits for it once.
   it('answers its first call within budget', () => {
     const start = Date.now();
     createScrubber().redactString('first call');
